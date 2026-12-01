@@ -17,6 +17,8 @@ import com.propertypilot.infrastructure.persistence.entity.ServiceRequestEntity;
 import com.propertypilot.infrastructure.persistence.entity.CustomerSubscriptionEntity;
 import com.propertypilot.infrastructure.persistence.repository.CustomerSubscriptionRepository;
 import com.propertypilot.infrastructure.persistence.repository.SubscriptionPlanVersionRepository;
+import com.propertypilot.infrastructure.persistence.repository.ServiceRequestRepository;
+import com.propertypilot.domain.enums.ServiceRequestStatus;
 import com.propertypilot.web.exception.ResourceNotFoundException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -43,6 +45,7 @@ public class BillingServiceImpl
     private final PaymentRepository settledPaymentLookup;
     private final CustomerSubscriptionRepository customerSubscriptionRepository;
     private final com.propertypilot.infrastructure.persistence.repository.SubscriptionPlanVersionRepository planVersionRepository;
+    private final ServiceRequestRepository serviceRequestRepository;
 
     public BillingServiceImpl(
             SecurityService securityService,
@@ -51,7 +54,8 @@ public class BillingServiceImpl
             DealRepository dealRepository,
             PaymentRepository settledPaymentLookup,
             CustomerSubscriptionRepository customerSubscriptionRepository,
-            SubscriptionPlanVersionRepository planVersionRepository) {
+            SubscriptionPlanVersionRepository planVersionRepository,
+            ServiceRequestRepository serviceRequestRepository) {
         this.securityService = securityService;
         this.invoiceRepository = invoiceRepository;
         this.customerRepository = customerRepository;
@@ -59,6 +63,7 @@ public class BillingServiceImpl
         this.settledPaymentLookup = settledPaymentLookup;
         this.customerSubscriptionRepository = customerSubscriptionRepository;
         this.planVersionRepository = planVersionRepository;
+        this.serviceRequestRepository = serviceRequestRepository;
     }
 
    @Override
@@ -175,9 +180,45 @@ invoice.setInvoiceType(
         invoice.setTaxAmount(tax);
         invoice.setCurrencyCode(estimate.getCurrencyCode());
         invoice.setStatus(InvoiceStatus.DRAFT);
+        invoice.setIssuedAt(null);
         invoice.setDescription(request.getService().getServiceName() + " service");
         invoice.setInvoiceNumber(generateInvoiceNumber());
         return mapInvoice(invoiceRepository.save(invoice));
+    }
+
+    @Override
+    public InvoiceResponse createInvoiceForAcceptedServiceRequest(ServiceRequestEntity request) {
+        if (request == null || request.getServiceRequestId() == null || request.getCustomer() == null
+                || request.getPricingEstimate() == null || request.getService() == null
+                || !"ACCEPTED".equals(request.getPricingEstimate().getStatus())) {
+            throw new com.propertypilot.web.exception.BusinessException(
+                    "An accepted priced service request is required to create its advance collection invoice");
+        }
+        if (!Boolean.TRUE.equals(request.getService().getBillable())) return null;
+        var estimate = request.getPricingEstimate();
+        BigDecimal total = estimate.getTotalAmount();
+        BigDecimal tax = estimate.getTaxAmount() == null ? BigDecimal.ZERO : estimate.getTaxAmount();
+        if (total == null || total.signum() <= 0 || tax.signum() < 0 || tax.compareTo(total) > 0
+                || estimate.getRequiredAdvanceAmount() == null) {
+            throw new com.propertypilot.web.exception.BusinessException("Accepted quote billing snapshot is incomplete");
+        }
+        List<InvoiceEntity> existing = invoiceRepository.findByEntityTypeAndEntityId(
+                BillingEntityType.SERVICE_REQUEST, request.getServiceRequestId());
+        if (!existing.isEmpty()) return mapInvoice(existing.get(0));
+
+        InvoiceEntity invoice = new InvoiceEntity();
+        invoice.setCustomer(request.getCustomer());
+        invoice.setEntityType(BillingEntityType.SERVICE_REQUEST);
+        invoice.setEntityId(request.getServiceRequestId());
+        invoice.setInvoiceType(InvoiceType.SERVICE_CHARGE);
+        invoice.setInvoiceAmount(total.subtract(tax));
+        invoice.setTaxAmount(tax);
+        invoice.setCurrencyCode(estimate.getCurrencyCode());
+        invoice.setStatus(InvoiceStatus.DRAFT);
+        invoice.setIssuedAt(null);
+        invoice.setDescription(request.getService().getServiceName() + " service - advance collection and final balance");
+        invoice.setInvoiceNumber(generateInvoiceNumber());
+        return mapInvoice(invoiceRepository.saveAndFlush(invoice));
     }
 
     @Override
@@ -250,10 +291,31 @@ invoice.setInvoiceType(
                 .orElseThrow(() -> new ResourceNotFoundException("Invoice not found"));
         securityService.validateOperationsAccess();
         if (invoice.getStatus() != InvoiceStatus.DRAFT) throw new com.propertypilot.web.exception.BusinessException("Only draft invoices can be sent");
+        if (invoice.getEntityType() == BillingEntityType.SERVICE_REQUEST) {
+            ServiceRequestEntity request = serviceRequestRepository.findByIdForUpdate(invoice.getEntityId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Service request not found for invoice"));
+            if (!ServiceRequestStatus.COMPLETED.name().equals(request.getStatus())) {
+                throw new com.propertypilot.web.exception.BusinessException(
+                        "A service-request invoice can be issued only after the service is completed");
+            }
+        }
         OffsetDateTime issuedAt = OffsetDateTime.now();
         invoice.setIssuedAt(issuedAt);
-        invoice.setDueAt(issuedAt.plusDays(30));
-        invoice.setStatus(InvoiceStatus.SENT);
+        BigDecimal total = invoice.getInvoiceAmount().add(invoice.getTaxAmount());
+        BigDecimal settled = settledPaymentLookup.sumVerifiedSettledAmountByInvoiceAndCurrency(
+                invoiceId, com.propertypilot.domain.enums.PaymentStatus.SUCCESS, invoice.getCurrencyCode());
+        if (settled.compareTo(total) >= 0) {
+            invoice.setStatus(InvoiceStatus.PAID);
+            invoice.setPaidAt(settledPaymentLookup.findLatestSettlementTime(
+                    invoiceId, com.propertypilot.domain.enums.PaymentStatus.SUCCESS).orElse(issuedAt));
+            invoice.setDueAt(null);
+        } else if (settled.signum() > 0) {
+            invoice.setStatus(InvoiceStatus.PARTIALLY_PAID);
+            invoice.setDueAt(issuedAt.plusDays(30));
+        } else {
+            invoice.setStatus(InvoiceStatus.SENT);
+            invoice.setDueAt(issuedAt.plusDays(30));
+        }
         return mapInvoice(invoiceRepository.save(invoice));
     }
 

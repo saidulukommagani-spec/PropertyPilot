@@ -31,6 +31,15 @@ security:
 propertypilot:
   payment:
     webhook-secret: ${PAYMENT_WEBHOOK_SECRET}
+    razorpay:
+      enabled: ${RAZORPAY_ENABLED:false}
+      key-id: ${RAZORPAY_KEY_ID:}
+      key-secret: ${RAZORPAY_KEY_SECRET:}
+      webhook-secret: ${RAZORPAY_WEBHOOK_SECRET:}
+      webhook-previous-secret: ${RAZORPAY_WEBHOOK_PREVIOUS_SECRET:}
+      api-base-url: https://api.razorpay.com/v1
+      connect-timeout: 5s
+      read-timeout: 10s
   cors:
     allowed-origins: ${CORS_ALLOWED_ORIGINS}
 

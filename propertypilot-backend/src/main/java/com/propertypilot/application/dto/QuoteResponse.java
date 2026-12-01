@@ -16,6 +16,8 @@ public record QuoteResponse(
         BigDecimal discountAmount,
         BigDecimal taxAmount,
         BigDecimal totalAmount,
+        BigDecimal advancePaymentPercentage,
+        BigDecimal requiredAdvanceAmount,
         String currencyCode,
         BigDecimal standardPrice,
         BigDecimal savings,

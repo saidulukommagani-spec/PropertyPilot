@@ -39,6 +39,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
  * complete Flyway schema. The container receives a random host port.
  */
 @Testcontainers
+@org.springframework.context.annotation.Import(DisableScheduledJobsTestConfiguration.class)
 @SpringBootTest(properties = {
         "spring.jpa.hibernate.ddl-auto=validate",
         "spring.flyway.enabled=true",

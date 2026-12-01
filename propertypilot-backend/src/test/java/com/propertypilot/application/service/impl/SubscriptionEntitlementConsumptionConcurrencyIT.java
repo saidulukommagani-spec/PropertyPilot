@@ -35,6 +35,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 /** PostgreSQL-backed quota and idempotency checks for entitlement consumption. */
 @Testcontainers
+@org.springframework.context.annotation.Import(DisableScheduledJobsTestConfiguration.class)
 @SpringBootTest(properties = {
         "spring.jpa.hibernate.ddl-auto=validate",
         "spring.flyway.enabled=true",

@@ -60,6 +60,8 @@ class QuoteServiceImplTest {
         ServiceEntity serviceEntity = new ServiceEntity();
         serviceEntity.setServiceId(UUID.randomUUID());
         serviceEntity.setServiceName("Property inspection");
+        serviceEntity.setBillable(true);
+        serviceEntity.setAdvancePaymentPercentage(new BigDecimal("30.00"));
         estimate = new PricingEstimateEntity();
         estimate.setPricingEstimateId(quoteId);
         estimate.setCustomer(customer);
@@ -69,6 +71,8 @@ class QuoteServiceImplTest {
         estimate.setDiscountAmount(new BigDecimal("100.00"));
         estimate.setTaxAmount(new BigDecimal("162.00"));
         estimate.setTotalAmount(new BigDecimal("1062.00"));
+        estimate.setAdvancePaymentPercentage(new BigDecimal("30.00"));
+        estimate.setRequiredAdvanceAmount(new BigDecimal("318.60"));
         estimate.setCurrencyCode("INR");
         estimate.setStatus("ACTIVE");
         estimate.setExpiresAt(OffsetDateTime.now().plusMinutes(15));
@@ -82,10 +86,14 @@ class QuoteServiceImplTest {
 
     @Test
     void acceptsQuoteWithoutChangingFrozenAmounts() {
+        estimate.getService().setAdvancePaymentPercentage(new BigDecimal("80.00"));
         var result = service.acceptQuote(quoteId);
 
         assertThat(result.status()).isEqualTo("ACCEPTED");
         assertThat(result.totalAmount()).isEqualByComparingTo("1062.00");
+        assertThat(result.advancePaymentPercentage()).isEqualByComparingTo("30.00");
+        assertThat(result.requiredAdvanceAmount()).isEqualByComparingTo("318.60");
+        assertThat(estimate.getAdvancePaymentPercentage()).isEqualByComparingTo("30.00");
         assertThat(result.acceptedAt()).isNotNull();
         assertThat(estimate.getAcceptedByUserId()).isEqualTo(actorId);
         assertThat(result.standardPrice()).isEqualByComparingTo("1200.00");
@@ -134,6 +142,17 @@ class QuoteServiceImplTest {
     }
 
     @Test
+    void refusesToAcceptLegacyQuoteWithoutCapturedAdvanceInsteadOfUsingCurrentServiceSetting() {
+        estimate.setAdvancePaymentPercentage(null);
+        estimate.setRequiredAdvanceAmount(null);
+
+        assertThatThrownBy(() -> service.acceptQuote(quoteId))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("predates advance terms");
+        verify(estimates, never()).save(any(PricingEstimateEntity.class));
+    }
+
+    @Test
     void acceptsAndCreatesRequestWithinTheQuoteTransaction() {
         CreateServiceRequestRequest request = new CreateServiceRequestRequest();
         ServiceRequestResponse created = new ServiceRequestResponse();
@@ -152,6 +171,8 @@ class QuoteServiceImplTest {
     void repeatedAcceptAndBookCallUsesTheSameQuoteToReturnExistingRequest() {
         estimate.setStatus("ACCEPTED");
         estimate.setAcceptedAt(OffsetDateTime.now().minusMinutes(1));
+        estimate.setAdvancePaymentPercentage(new BigDecimal("30.00"));
+        estimate.setRequiredAdvanceAmount(new BigDecimal("318.60"));
         CreateServiceRequestRequest request = new CreateServiceRequestRequest();
         ServiceRequestResponse existing = new ServiceRequestResponse();
         when(requests.createRequest(request)).thenReturn(existing);

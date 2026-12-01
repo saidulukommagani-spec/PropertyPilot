@@ -18,7 +18,7 @@ const formatDate = (date: string) => { if (!date) return '—'; const parsed = n
 
 type ServiceDraft = {
   serviceCode: string; serviceName: string; category: string; catalogGroup: string; catalogPriority: string; deliveryPolicy: string; frequency: string; catalogNotes: string;
-  eligiblePropertyTypes: string[]; conditionalPropertyTypes: string[]; basePrice: string; activeFlag: boolean;
+  eligiblePropertyTypes: string[]; conditionalPropertyTypes: string[]; basePrice: string; advancePaymentPercentage: string; activeFlag: boolean;
   requiresVisit: boolean; visitMandatory: boolean; maxVisitsAllowed: string; requiresGps: boolean; gpsRadiusKm: string;
   requiresBeforePhoto: boolean; requiresAfterPhoto: boolean; requiresSignature: boolean; requiresDocumentUpload: boolean; remote: boolean; billable: boolean;
 };
@@ -38,7 +38,7 @@ const readPricingConfiguration = (raw: string): PricingRuleConfiguration => {
 const dateInput = (value: unknown) => { if (typeof value !== 'string' || !value) return ''; const date = new Date(value); return Number.isNaN(date.valueOf()) ? '' : new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
 const PROPERTY_TYPE_OPTIONS = ['PLOT','HOUSE','VILLA','APARTMENT','COMMERCIAL_PROPERTY','AGRICULTURAL_LAND','TOWNHOUSE','INDUSTRIAL_PROPERTY','OTHER'];
 const propertyTypeLabel = (value: string) => value.split('_').map((part) => part.charAt(0) + part.slice(1).toLowerCase()).join(' ');
-const newServiceDraft = (): ServiceDraft => ({ serviceCode: '', serviceName: '', category: '', catalogGroup: '', catalogPriority: 'CORE', deliveryPolicy: '', frequency: '', catalogNotes: '', eligiblePropertyTypes: [], conditionalPropertyTypes: [], basePrice: '0', activeFlag: false,
+const newServiceDraft = (): ServiceDraft => ({ serviceCode: '', serviceName: '', category: '', catalogGroup: '', catalogPriority: 'CORE', deliveryPolicy: '', frequency: '', catalogNotes: '', eligiblePropertyTypes: [], conditionalPropertyTypes: [], basePrice: '0', advancePaymentPercentage: '', activeFlag: false,
   requiresVisit: false, visitMandatory: false, maxVisitsAllowed: '0', requiresGps: false, gpsRadiusKm: '0.200',
   requiresBeforePhoto: false, requiresAfterPhoto: false, requiresSignature: false, requiresDocumentUpload: false, remote: false, billable: true });
 const serviceDraftFrom = (record: Record<string, unknown>): ServiceDraft => ({
@@ -46,7 +46,7 @@ const serviceDraftFrom = (record: Record<string, unknown>): ServiceDraft => ({
   catalogGroup: String(record.catalogGroup ?? record.category ?? 'General Services'), catalogPriority: String(record.catalogPriority ?? 'CORE'),
   deliveryPolicy: String(record.deliveryPolicy ?? ''), frequency: String(record.frequency ?? ''), catalogNotes: String(record.catalogNotes ?? ''),
   eligiblePropertyTypes: Array.isArray(record.eligiblePropertyTypes) ? record.eligiblePropertyTypes.map(String) : [],
-  conditionalPropertyTypes: Array.isArray(record.conditionalPropertyTypes) ? record.conditionalPropertyTypes.map(String) : [], basePrice: String(record.basePrice ?? 0),
+  conditionalPropertyTypes: Array.isArray(record.conditionalPropertyTypes) ? record.conditionalPropertyTypes.map(String) : [], basePrice: String(record.basePrice ?? 0), advancePaymentPercentage: record.advancePaymentPercentage == null ? '' : String(record.advancePaymentPercentage),
   activeFlag: record.activeFlag === true, requiresVisit: record.requiresVisit === true, visitMandatory: record.visitMandatory === true,
   maxVisitsAllowed: String(record.maxVisitsAllowed ?? 0), requiresGps: record.requiresGps === true, gpsRadiusKm: String(record.gpsRadiusKm ?? '0.200'),
   requiresBeforePhoto: record.requiresBeforePhoto === true, requiresAfterPhoto: record.requiresAfterPhoto === true, requiresSignature: record.requiresSignature === true,
@@ -76,9 +76,11 @@ export default function AdminDirectoryPage() {
   const [catalogServices, setCatalogServices] = useState<CatalogServiceOption[]>([]); const [catalogServicesLoading, setCatalogServicesLoading] = useState(false);
   const saveService = useMutation({
     mutationFn: async (draft: ServiceDraft) => {
-      const payload = { ...draft, serviceCode: draft.serviceCode.trim().toUpperCase(), serviceName: draft.serviceName.trim(), category: draft.category.trim().toUpperCase(), catalogGroup: draft.catalogGroup.trim(), catalogPriority: draft.catalogPriority.toUpperCase(), basePrice: Number(draft.basePrice), maxVisitsAllowed: Number(draft.maxVisitsAllowed), gpsRadiusKm: Number(draft.gpsRadiusKm) };
+      const advancePercentage = draft.advancePaymentPercentage.trim() === '' ? null : Number(draft.advancePaymentPercentage);
+      const payload = { ...draft, advancePaymentPercentage: advancePercentage, serviceCode: draft.serviceCode.trim().toUpperCase(), serviceName: draft.serviceName.trim(), category: draft.category.trim().toUpperCase(), catalogGroup: draft.catalogGroup.trim(), catalogPriority: draft.catalogPriority.toUpperCase(), basePrice: Number(draft.basePrice), maxVisitsAllowed: Number(draft.maxVisitsAllowed), gpsRadiusKm: Number(draft.gpsRadiusKm) };
       if (!/^[A-Z][A-Z0-9_]{1,79}$/.test(payload.serviceCode)) throw new Error('Use a stable service code such as PROPERTY_INSPECTION.');
       if (!/^[A-Z][A-Z0-9_]{1,79}$/.test(payload.category)) throw new Error('Use a stable service type code such as INSPECTION or DOCUMENTS.');
+      if (draft.billable && (advancePercentage === null || !Number.isFinite(advancePercentage) || advancePercentage < 0 || advancePercentage > 100 || !/^\d{1,3}(\.\d{1,2})?$/.test(draft.advancePaymentPercentage.trim()))) throw new Error('Configure a billable service advance between 0% and 100%, with at most two decimal places.');
       if (!payload.serviceName || !payload.catalogGroup || !Number.isFinite(payload.basePrice) || payload.basePrice < 0 || !Number.isInteger(payload.maxVisitsAllowed) || payload.maxVisitsAllowed < 0 || !Number.isFinite(payload.gpsRadiusKm) || payload.gpsRadiusKm < 0.001) throw new Error('Check the service name, catalogue category, price, visit limit, and GPS radius.');
       return serviceId ? (await apiClient.put(`/api/services/admin/${serviceId}`, payload)).data : (await apiClient.post('/api/services/admin', payload)).data;
     },
@@ -193,6 +195,7 @@ export default function AdminDirectoryPage() {
         <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2}>
           <TextField label="Customer-visible service name" value={serviceDraft.serviceName} onChange={(event) => setServiceDraft({ ...serviceDraft, serviceName: event.target.value })} required inputProps={{ maxLength: 200 }} fullWidth />
           <TextField label="Fallback base price" type="number" value={serviceDraft.basePrice} onChange={(event) => setServiceDraft({ ...serviceDraft, basePrice: event.target.value })} required inputProps={{ min: 0, step: '0.01' }} helperText="Used only when no effective service price rule exists. Use Set price for the administered customer pricing rate." fullWidth />
+          <TextField label="Advance payment (%)" type="number" value={serviceDraft.advancePaymentPercentage} onChange={(event) => setServiceDraft({ ...serviceDraft, advancePaymentPercentage: event.target.value })} required={serviceDraft.billable} inputProps={{ min: 0, max: 100, step: '0.01' }} helperText={serviceDraft.billable ? 'Required for billable services; leave unset only for non-billable services.' : 'Optional because this service is not billable.'} fullWidth />
         </Stack>
         <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2}>
           <TextField label="Delivery / visit policy" value={serviceDraft.deliveryPolicy} onChange={(event) => setServiceDraft({ ...serviceDraft, deliveryPolicy: event.target.value })} inputProps={{ maxLength: 255 }} fullWidth />

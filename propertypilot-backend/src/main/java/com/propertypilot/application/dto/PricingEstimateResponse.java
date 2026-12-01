@@ -24,6 +24,9 @@ public class PricingEstimateResponse {
 
     private BigDecimal totalAmount;
 
+    private BigDecimal advancePaymentPercentage;
+    private BigDecimal requiredAdvanceAmount;
+
     private String currencyCode;
 
     private String status;
@@ -108,6 +111,11 @@ public class PricingEstimateResponse {
     public void setTotalAmount(BigDecimal totalAmount) {
         this.totalAmount = totalAmount;
     }
+
+    public BigDecimal getAdvancePaymentPercentage() { return advancePaymentPercentage; }
+    public void setAdvancePaymentPercentage(BigDecimal value) { advancePaymentPercentage = value; }
+    public BigDecimal getRequiredAdvanceAmount() { return requiredAdvanceAmount; }
+    public void setRequiredAdvanceAmount(BigDecimal value) { requiredAdvanceAmount = value; }
 
     public String getCurrencyCode() {
         return currencyCode;

@@ -6,6 +6,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.times;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import com.propertypilot.application.dto.UpdateServiceRequestRequest;
@@ -36,6 +39,8 @@ import com.propertypilot.infrastructure.persistence.entity.CustomerEntity;
 
 import com.propertypilot.infrastructure.persistence.entity.ServiceEntity;
 import com.propertypilot.infrastructure.persistence.entity.ServiceRequestEntity;
+import com.propertypilot.infrastructure.persistence.entity.ServiceAssignmentEntity;
+import com.propertypilot.infrastructure.persistence.entity.VisitEntity;
 import com.propertypilot.infrastructure.persistence.entity.PricingEstimateEntity;
 import com.propertypilot.infrastructure.persistence.entity.LeadEntity;
 
@@ -43,13 +48,18 @@ import com.propertypilot.infrastructure.persistence.repository.AgentAssignmentRe
 import com.propertypilot.infrastructure.persistence.repository.AgentRepository;
 import com.propertypilot.infrastructure.persistence.repository.ServiceRequestRepository;
 import com.propertypilot.infrastructure.persistence.repository.ServiceRequestStatusHistoryRepository;
+import com.propertypilot.infrastructure.persistence.repository.ServiceAssignmentRepository;
 import com.propertypilot.infrastructure.persistence.repository.PricingEstimateRepository;
 import com.propertypilot.infrastructure.persistence.repository.LeadRepository;
 import com.propertypilot.infrastructure.persistence.repository.LeadActivityRepository;
 import com.propertypilot.infrastructure.persistence.repository.ServiceSlaPolicyRepository;
+import com.propertypilot.infrastructure.persistence.repository.VisitRepository;
+import com.propertypilot.infrastructure.persistence.repository.PaymentRepository;
+import com.propertypilot.infrastructure.persistence.repository.InvoiceRepository;
 import com.propertypilot.infrastructure.persistence.repository.UserRepository;
 import com.propertypilot.web.exception.BusinessException;
 import com.propertypilot.web.exception.ResourceNotFoundException;
+import org.springframework.security.access.AccessDeniedException;
 
 import java.util.Optional;
 import java.util.List;
@@ -98,6 +108,18 @@ class ServiceRequestServiceImplTest {
 
     @Mock
     private SecurityService securityService;
+
+    @Mock
+    private VisitRepository visitRepository;
+
+    @Mock
+    private PaymentRepository paymentRepository;
+
+    @Mock
+    private InvoiceRepository invoiceRepository;
+
+    @Mock
+    private ServiceAssignmentRepository serviceAssignmentRepository;
 
     @InjectMocks
     private ServiceRequestServiceImpl service;
@@ -195,6 +217,8 @@ private PricingEstimateEntity acceptedQuote() {
     catalogService.setServiceCode("PROPERTY_INSPECTION");
     catalogService.setServiceName("Property inspection");
     catalogService.setActiveFlag(true);
+    catalogService.setBillable(true);
+    catalogService.setAdvancePaymentPercentage(new BigDecimal("30.00"));
     PricingEstimateEntity quote = new PricingEstimateEntity();
     quote.setPricingEstimateId(UUID.randomUUID());
     quote.setCustomer(customer);
@@ -204,11 +228,13 @@ private PricingEstimateEntity acceptedQuote() {
     quote.setAcceptedAt(java.time.OffsetDateTime.now().minusMinutes(1));
     quote.setExpiresAt(java.time.OffsetDateTime.now().plusMinutes(15));
     quote.setTotalAmount(new BigDecimal("1250.75"));
+    quote.setAdvancePaymentPercentage(new BigDecimal("30.00"));
+    quote.setRequiredAdvanceAmount(new BigDecimal("375.23"));
     return quote;
 }
 
 @Test
-void createRequest_success_usesAcceptedQuoteAndDoesNotCreateInvoice() {
+void createRequest_createsPaymentPendingRequestAndFullValueAdvanceInvoice() {
     PricingEstimateEntity quote = acceptedQuote();
     CreateServiceRequestRequest request = new CreateServiceRequestRequest();
     request.setQuoteId(quote.getPricingEstimateId());
@@ -229,11 +255,42 @@ void createRequest_success_usesAcceptedQuoteAndDoesNotCreateInvoice() {
     assertThat(response.getPropertyId()).isEqualTo(quote.getProperty().getPropertyId());
     assertThat(response.getServiceId()).isEqualTo(quote.getService().getServiceId());
     assertThat(response.getAmount()).isEqualByComparingTo("1250.75");
+    assertThat(response.getStatus()).isEqualTo(ServiceRequestStatus.PENDING_PAYMENT.name());
     assertThat(response.getRequestType()).isEqualTo("PROPERTY_INSPECTION");
     verify(serviceRequestRepository).saveAndFlush(any(ServiceRequestEntity.class));
     verify(eligibilityEngine).validateEligibility(quote.getService().getServiceId(), quote.getProperty().getPropertyId());
     verify(statusHistoryRepository).save(any());
-    verifyNoInteractions(billingService);
+    verify(billingService).createInvoiceForAcceptedServiceRequest(any(ServiceRequestEntity.class));
+}
+
+@Test
+void verifiedAdvanceSettlementMovesPersistedRequestToAssignmentQueueWithoutUserActor() {
+    PricingEstimateEntity quote = acceptedQuote();
+    ServiceRequestEntity request = requestEntity();
+    request.setServiceRequestId(UUID.randomUUID());
+    request.setStatus(ServiceRequestStatus.PENDING_PAYMENT.name());
+    request.setPricingEstimate(quote);
+    var invoice = new com.propertypilot.infrastructure.persistence.entity.InvoiceEntity();
+    invoice.setInvoiceId(UUID.randomUUID());
+    invoice.setCurrencyCode("INR");
+    when(serviceRequestRepository.findByIdForUpdate(request.getServiceRequestId())).thenReturn(Optional.of(request));
+    when(invoiceRepository.findByEntityTypeAndEntityId(BillingEntityType.SERVICE_REQUEST,
+            request.getServiceRequestId())).thenReturn(List.of(invoice));
+    when(paymentRepository.sumVerifiedSettledAmountByInvoiceAndCurrency(invoice.getInvoiceId(),
+            com.propertypilot.domain.enums.PaymentStatus.SUCCESS, "INR")).thenReturn(new BigDecimal("375.23"));
+    when(serviceRequestRepository.save(request)).thenReturn(request);
+
+    service.advancePaymentSettled(request.getServiceRequestId());
+
+    assertThat(request.getStatus()).isEqualTo(ServiceRequestStatus.PENDING_ASSIGNMENT.name());
+    org.mockito.ArgumentCaptor<com.propertypilot.infrastructure.persistence.entity.ServiceRequestStatusHistoryEntity> history =
+            org.mockito.ArgumentCaptor.forClass(
+                    com.propertypilot.infrastructure.persistence.entity.ServiceRequestStatusHistoryEntity.class);
+    verify(statusHistoryRepository).save(history.capture());
+    assertThat(history.getValue().getPreviousStatus()).isEqualTo(ServiceRequestStatus.PENDING_PAYMENT.name());
+    assertThat(history.getValue().getNewStatus()).isEqualTo(ServiceRequestStatus.PENDING_ASSIGNMENT.name());
+    assertThat(history.getValue().getCreatedBy()).isNull();
+    verify(securityService, never()).getCurrentUserId();
 }
 
 @Test
@@ -521,12 +578,22 @@ void assignRequest_success() {
     UUID assignedBy =
             UUID.randomUUID();
 
+    AgentEntity agent = agent();
+    UUID actorId = UUID.randomUUID();
+
     when(serviceRequestRepository.findByIdForUpdate(
             entity.getServiceRequestId()))
             .thenReturn(Optional.of(entity));
 
     when(serviceRequestRepository.save(any()))
             .thenAnswer(i -> i.getArgument(0));
+    when(agentRepository.findByAgentIdAndStatus(assignedTo, "ACTIVE"))
+            .thenReturn(Optional.of(agent));
+    when(agentAssignmentRepository.findByServiceRequest_ServiceRequestIdAndAssignmentStatusIn(
+            entity.getServiceRequestId(), List.of("ASSIGNED", "ACCEPTED", "IN_PROGRESS")))
+            .thenReturn(Optional.empty());
+    when(agentAssignmentRepository.save(any())).thenAnswer(i -> i.getArgument(0));
+    when(securityService.getCurrentUserId()).thenReturn(actorId);
 
     ServiceRequestResponse response =
             service.assignRequest(
@@ -539,8 +606,158 @@ void assignRequest_success() {
             .isEqualTo(
                     ServiceRequestStatus.ASSIGNED.name());
 
+    assertThat(entity.getAssignedTo()).isEqualTo(agent.getAgentId());
+    assertThat(entity.getAssignedBy()).isEqualTo(actorId);
+    verify(agentAssignmentRepository).save(argThat(assignment ->
+            assignment.getServiceRequest() == entity
+                    && assignment.getAgent() == agent
+                    && "ASSIGNED".equals(assignment.getAssignmentStatus())
+                    && "Assigned".equals(assignment.getAssignmentNotes())
+                    && actorId.equals(assignment.getCreatedBy())));
+
     verify(statusHistoryRepository)
             .save(any());
+}
+
+@Test
+void adminAssignmentRequiresPendingAssignmentAndWritesCanonicalAssignment() {
+    ServiceRequestEntity request = requestEntity();
+    request.setStatus(ServiceRequestStatus.PENDING_ASSIGNMENT.name());
+    AgentEntity agent = agent();
+    UUID userId = UUID.randomUUID();
+    when(serviceRequestRepository.findByIdForUpdate(request.getServiceRequestId()))
+            .thenReturn(Optional.of(request));
+    when(agentRepository.findByUser_UserIdAndStatus(userId, "ACTIVE"))
+            .thenReturn(Optional.of(agent));
+    when(agentAssignmentRepository.findByServiceRequest_ServiceRequestIdAndAssignmentStatusIn(
+            request.getServiceRequestId(), List.of("ASSIGNED", "ACCEPTED", "IN_PROGRESS")))
+            .thenReturn(Optional.empty());
+    when(agentAssignmentRepository.save(any())).thenAnswer(i -> i.getArgument(0));
+    when(serviceRequestRepository.save(any())).thenAnswer(i -> i.getArgument(0));
+    when(securityService.getCurrentUserId()).thenReturn(UUID.randomUUID());
+
+    ServiceRequestResponse response = service.assignAgentForAdmin(request.getServiceRequestId(), userId);
+
+    assertThat(response.getStatus()).isEqualTo("ASSIGNED");
+    assertThat(request.getAssignedTo()).isEqualTo(agent.getAgentId());
+    verify(securityService).validateAdminAccess();
+    verify(agentAssignmentRepository).save(argThat(assignment ->
+            assignment.getAgent() == agent && "ASSIGNED".equals(assignment.getAssignmentStatus())
+                    && "Assigned by admin".equals(assignment.getAssignmentNotes())));
+    verify(statusHistoryRepository).save(argThat(history ->
+            "PENDING_ASSIGNMENT".equals(history.getPreviousStatus())
+                    && "ASSIGNED".equals(history.getNewStatus())));
+}
+
+@Test
+void adminAssignmentRejectsOtherStatusesBeforeAnyWrite() {
+    ServiceRequestEntity request = requestEntity();
+    when(serviceRequestRepository.findByIdForUpdate(request.getServiceRequestId()))
+            .thenReturn(Optional.of(request));
+
+    assertThatThrownBy(() -> service.assignAgentForAdmin(request.getServiceRequestId(), UUID.randomUUID()))
+            .isInstanceOf(BusinessException.class)
+            .hasMessageContaining("status NEW");
+
+    verify(agentAssignmentRepository, never()).save(any());
+    verify(agentAssignmentRepository, never()).saveAndFlush(any());
+    verify(serviceRequestRepository, never()).save(any());
+    verify(statusHistoryRepository, never()).save(any());
+}
+
+@Test
+void adminAssignmentRejectsReassignmentFromAssignedState() {
+    ServiceRequestEntity request = requestEntity();
+    request.setStatus(ServiceRequestStatus.ASSIGNED.name());
+    when(serviceRequestRepository.findByIdForUpdate(request.getServiceRequestId()))
+            .thenReturn(Optional.of(request));
+
+    assertThatThrownBy(() -> service.assignAgentForAdmin(request.getServiceRequestId(), UUID.randomUUID()))
+            .isInstanceOf(BusinessException.class)
+            .hasMessageContaining("status ASSIGNED");
+
+    verify(agentAssignmentRepository, never()).save(any());
+    verify(serviceRequestRepository, never()).save(any());
+    verify(statusHistoryRepository, never()).save(any());
+}
+
+@Test
+void assignmentRejectsQuoteBackedBillableRequestWithoutVerifiedAdvance() {
+    ServiceRequestEntity request = requestEntity();
+    PricingEstimateEntity quote = acceptedQuote();
+    quote.setRequiredAdvanceAmount(new BigDecimal("375.23"));
+    request.setPricingEstimate(quote);
+    request.setService(quote.getService());
+    request.setStatus(ServiceRequestStatus.PENDING_ASSIGNMENT.name());
+    var invoice = new com.propertypilot.infrastructure.persistence.entity.InvoiceEntity();
+    invoice.setInvoiceId(UUID.randomUUID());
+    invoice.setCurrencyCode("INR");
+    when(serviceRequestRepository.findByIdForUpdate(request.getServiceRequestId())).thenReturn(Optional.of(request));
+    when(invoiceRepository.findByEntityTypeAndEntityId(BillingEntityType.SERVICE_REQUEST,
+            request.getServiceRequestId())).thenReturn(List.of(invoice));
+    when(paymentRepository.sumVerifiedSettledAmountByInvoiceAndCurrency(invoice.getInvoiceId(),
+            com.propertypilot.domain.enums.PaymentStatus.SUCCESS, "INR")).thenReturn(BigDecimal.ZERO);
+
+    assertThatThrownBy(() -> service.assignAgentWithNotes(request.getServiceRequestId(), UUID.randomUUID(), "Assign"))
+            .isInstanceOf(BusinessException.class)
+            .hasMessageContaining("must settle before assignment");
+
+    verify(agentRepository, never()).findByAgentIdAndStatus(any(), any());
+    verify(agentAssignmentRepository, never()).save(any());
+    verify(serviceRequestRepository, never()).save(any());
+}
+
+@Test
+void legacyAssignmentRejectsReassignmentWithoutPartialChanges() {
+    ServiceRequestEntity request = requestEntity();
+    request.setStatus(ServiceRequestStatus.ASSIGNED.name());
+    when(serviceRequestRepository.findByIdForUpdate(request.getServiceRequestId()))
+            .thenReturn(Optional.of(request));
+
+    assertThatThrownBy(() -> service.assignRequest(request.getServiceRequestId(), UUID.randomUUID(),
+            UUID.randomUUID(), "Legacy reassign"))
+            .isInstanceOf(BusinessException.class)
+            .hasMessageContaining("status ASSIGNED");
+
+    verify(agentRepository, never()).findByAgentIdAndStatus(any(), any());
+    verify(agentAssignmentRepository, never()).save(any());
+    verify(serviceRequestRepository, never()).save(any());
+    verify(statusHistoryRepository, never()).save(any());
+}
+
+@Test
+void legacyAssignmentRetainsOperationsAuthorization() {
+    ServiceRequestEntity request = requestEntity();
+    when(serviceRequestRepository.findByIdForUpdate(request.getServiceRequestId()))
+            .thenReturn(Optional.of(request));
+    doThrow(new AccessDeniedException("Operations access required"))
+            .when(securityService).validateOperationsAccess();
+
+    assertThatThrownBy(() -> service.assignRequest(request.getServiceRequestId(), UUID.randomUUID(),
+            UUID.randomUUID(), "Assignment"))
+            .isInstanceOf(AccessDeniedException.class);
+
+    verify(agentRepository, never()).findByAgentIdAndStatus(any(), any());
+    verify(agentAssignmentRepository, never()).save(any());
+    verify(serviceRequestRepository, never()).save(any());
+    verify(statusHistoryRepository, never()).save(any());
+}
+
+@Test
+void standardAssignmentRejectsInProgressWithoutReassignmentWrites() {
+    ServiceRequestEntity request = requestEntity();
+    request.setStatus(ServiceRequestStatus.IN_PROGRESS.name());
+    when(serviceRequestRepository.findByIdForUpdate(request.getServiceRequestId()))
+            .thenReturn(Optional.of(request));
+
+    assertThatThrownBy(() -> service.assignAgent(request.getServiceRequestId(), UUID.randomUUID()))
+            .isInstanceOf(BusinessException.class)
+            .hasMessageContaining("status IN_PROGRESS");
+
+    verify(agentAssignmentRepository, never()).save(any());
+    verify(agentAssignmentRepository, never()).saveAndFlush(any());
+    verify(serviceRequestRepository, never()).save(any());
+    verify(statusHistoryRepository, never()).save(any());
 }
 
 @Test
@@ -850,6 +1067,105 @@ void completeRequest_success() {
 }
 
 @Test
+void completeRequestAfterAdminReview_runsValidatedCompletionAndBillableEffects() {
+    ServiceRequestEntity request = requestEntity();
+    request.setStatus(ServiceRequestStatus.UNDER_REVIEW.name());
+    request.setPricingEstimate(new PricingEstimateEntity());
+    request.getService().setBillable(true);
+    AgentAssignmentEntity activeAssignment = assignment();
+    activeAssignment.setAssignmentStatus("IN_PROGRESS");
+    when(serviceRequestRepository.findByIdForUpdate(request.getServiceRequestId()))
+            .thenReturn(Optional.of(request));
+    when(agentAssignmentRepository.findByServiceRequest_ServiceRequestIdAndAssignmentStatus(
+            request.getServiceRequestId(), "IN_PROGRESS"))
+            .thenReturn(Optional.of(activeAssignment));
+    when(serviceRequestRepository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+    ServiceRequestResponse response = service.completeRequestAfterAdminReview(
+            request.getServiceRequestId(), "Evidence reviewed and approved");
+
+    assertThat(response.getStatus()).isEqualTo(ServiceRequestStatus.COMPLETED.name());
+    assertThat(request.getCompletedAt()).isNotNull();
+    assertThat(activeAssignment.getAssignmentStatus()).isEqualTo("COMPLETED");
+    assertThat(activeAssignment.getEndedAt()).isNotNull();
+    verify(securityService).validateAdminAccess();
+    verify(completionValidationService).validateCompletionRequirements(request);
+    verify(statusHistoryRepository).save(argThat(history ->
+            ServiceRequestStatus.UNDER_REVIEW.name().equals(history.getPreviousStatus())
+                    && ServiceRequestStatus.COMPLETED.name().equals(history.getNewStatus())));
+    verify(agentAssignmentRepository).save(activeAssignment);
+    verify(billingService).createInvoiceFromCompletedServiceRequest(request);
+}
+
+@Test
+void completeRequestAfterAdminReview_rejectsMissingCompletionRequirementsBeforeWrites() {
+    ServiceRequestEntity request = requestEntity();
+    request.setStatus(ServiceRequestStatus.UNDER_REVIEW.name());
+    AgentAssignmentEntity activeAssignment = assignment();
+    activeAssignment.setAssignmentStatus("IN_PROGRESS");
+    when(serviceRequestRepository.findByIdForUpdate(request.getServiceRequestId()))
+            .thenReturn(Optional.of(request));
+    when(agentAssignmentRepository.findByServiceRequest_ServiceRequestIdAndAssignmentStatus(
+            request.getServiceRequestId(), "IN_PROGRESS"))
+            .thenReturn(Optional.of(activeAssignment));
+    doThrow(new BusinessException("At least one completed visit is required"))
+            .when(completionValidationService).validateCompletionRequirements(request);
+
+    assertThatThrownBy(() -> service.completeRequestAfterAdminReview(
+            request.getServiceRequestId(), "Review attempted"))
+            .isInstanceOf(BusinessException.class)
+            .hasMessage("At least one completed visit is required");
+
+    assertThat(request.getStatus()).isEqualTo(ServiceRequestStatus.UNDER_REVIEW.name());
+    assertThat(request.getCompletedAt()).isNull();
+    assertThat(activeAssignment.getAssignmentStatus()).isEqualTo("IN_PROGRESS");
+    verify(serviceRequestRepository, never()).save(any());
+    verify(statusHistoryRepository, never()).save(any());
+    verify(agentAssignmentRepository, never()).save(any());
+    verifyNoInteractions(billingService);
+}
+
+@Test
+void completeRequestAfterAdminReview_requiresAdminAuthorization() {
+    UUID requestId = UUID.randomUUID();
+    org.mockito.Mockito.doThrow(new AccessDeniedException("Admin role required"))
+            .when(securityService).validateAdminAccess();
+
+    assertThatThrownBy(() -> service.completeRequestAfterAdminReview(requestId, "Approved"))
+            .isInstanceOf(AccessDeniedException.class)
+            .hasMessage("Admin role required");
+
+    verifyNoInteractions(serviceRequestRepository, agentAssignmentRepository,
+            completionValidationService, statusHistoryRepository, billingService);
+}
+
+@Test
+void completeRequestAfterAdminReview_repeatedAttemptCannotDuplicateEffects() {
+    ServiceRequestEntity request = requestEntity();
+    request.setStatus(ServiceRequestStatus.UNDER_REVIEW.name());
+    request.setPricingEstimate(new PricingEstimateEntity());
+    request.getService().setBillable(true);
+    AgentAssignmentEntity activeAssignment = assignment();
+    activeAssignment.setAssignmentStatus("IN_PROGRESS");
+    when(serviceRequestRepository.findByIdForUpdate(request.getServiceRequestId()))
+            .thenReturn(Optional.of(request));
+    when(agentAssignmentRepository.findByServiceRequest_ServiceRequestIdAndAssignmentStatus(
+            request.getServiceRequestId(), "IN_PROGRESS"))
+            .thenReturn(Optional.of(activeAssignment));
+    when(serviceRequestRepository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+    service.completeRequestAfterAdminReview(request.getServiceRequestId(), "Approved");
+    assertThatThrownBy(() -> service.completeRequestAfterAdminReview(
+            request.getServiceRequestId(), "Approved again"))
+            .isInstanceOf(BusinessException.class)
+            .hasMessage("Only UNDER_REVIEW requests can be completed after admin review");
+
+    verify(billingService, times(1)).createInvoiceFromCompletedServiceRequest(request);
+    verify(statusHistoryRepository, times(1)).save(any());
+    verify(agentAssignmentRepository, times(1)).save(activeAssignment);
+}
+
+@Test
 void completeBillableQuotedRequest_CreatesInvoiceFromCompletedRequest() {
     ServiceRequestEntity request = requestEntity();
     request.setStatus(ServiceRequestStatus.IN_PROGRESS.name());
@@ -932,6 +1248,8 @@ void cancelRequest_success() {
 
     when(serviceRequestRepository.save(any()))
             .thenAnswer(i -> i.getArgument(0));
+    when(visitRepository.findByServiceRequest_ServiceRequestId(request.getServiceRequestId()))
+            .thenReturn(List.of());
 
     ServiceRequestResponse response =
             service.cancelRequest(
@@ -942,6 +1260,182 @@ void cancelRequest_success() {
             .isEqualTo(
                     ServiceRequestStatus.CANCELLED.name());
     verify(serviceRequestRepository).findByIdForUpdate(request.getServiceRequestId());
+    verify(visitRepository).findByServiceRequest_ServiceRequestId(request.getServiceRequestId());
+}
+
+@org.junit.jupiter.params.ParameterizedTest
+@org.junit.jupiter.params.provider.CsvSource({"ASSIGNED,ASSIGNED", "ACCEPTED,ACCEPTED", "IN_PROGRESS,IN_PROGRESS"})
+void cancelRequest_cancelsActiveAssignmentForSupportedLifecycleStages(String requestStatus, String assignmentStatus) {
+    ServiceRequestEntity request = requestEntity();
+    request.setStatus(requestStatus);
+    AgentAssignmentEntity assignment = assignment();
+    assignment.setServiceRequest(request);
+    assignment.setAssignmentStatus(assignmentStatus);
+    when(serviceRequestRepository.findByIdForUpdate(request.getServiceRequestId())).thenReturn(Optional.of(request));
+    when(securityService.hasRole("CUSTOMER")).thenReturn(true);
+    when(visitRepository.findByServiceRequest_ServiceRequestId(request.getServiceRequestId())).thenReturn(List.of());
+    when(agentAssignmentRepository.findByServiceRequest_ServiceRequestIdAndAssignmentStatusIn(
+            eq(request.getServiceRequestId()), any())).thenReturn(Optional.of(assignment));
+    when(serviceRequestRepository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+    service.cancelRequest(request.getServiceRequestId(), "Customer cancellation");
+
+    assertThat(request.getStatus()).isEqualTo("CANCELLED");
+    assertThat(assignment.getAssignmentStatus()).isEqualTo("CANCELLED");
+    assertThat(assignment.getEndedAt()).isNotNull();
+    verify(agentAssignmentRepository).save(assignment);
+    verify(statusHistoryRepository).save(any());
+}
+
+@Test
+void cancelRequest_cancelsScheduledVisitsAndPreservesCompletedVisits() {
+    ServiceRequestEntity request = requestEntity();
+    VisitEntity scheduled = visit(request, "SCHEDULED");
+    VisitEntity completed = visit(request, "COMPLETED");
+    when(serviceRequestRepository.findByIdForUpdate(request.getServiceRequestId())).thenReturn(Optional.of(request));
+    when(securityService.hasRole("CUSTOMER")).thenReturn(true);
+    when(visitRepository.findByServiceRequest_ServiceRequestId(request.getServiceRequestId()))
+            .thenReturn(List.of(scheduled, completed));
+    when(serviceRequestRepository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+    service.cancelRequest(request.getServiceRequestId(), "Customer cancellation");
+
+    assertThat(scheduled.getStatus()).isEqualTo("CANCELLED");
+    assertThat(scheduled.getCancellationReason()).isEqualTo("Customer cancellation");
+    assertThat(scheduled.getEndedAt()).isNull();
+    assertThat(completed.getStatus()).isEqualTo("COMPLETED");
+    verify(visitRepository).save(scheduled);
+    verify(visitRepository, never()).save(completed);
+}
+
+@Test
+void cancelRequest_closesActiveLegacyAssignmentsWithoutDeletingHistory() {
+    ServiceRequestEntity request = requestEntity();
+    request.setStatus("ASSIGNED");
+    UUID actorId = UUID.randomUUID();
+    ServiceAssignmentEntity legacyAssignment = new ServiceAssignmentEntity();
+    legacyAssignment.setServiceAssignmentId(UUID.randomUUID());
+    legacyAssignment.setServiceRequest(request);
+    legacyAssignment.setAssigneeType("AGENT");
+    legacyAssignment.setAssignedAt(java.time.OffsetDateTime.now().minusMinutes(1));
+    legacyAssignment.setStatus("ACTIVE");
+
+    when(serviceRequestRepository.findByIdForUpdate(request.getServiceRequestId()))
+            .thenReturn(Optional.of(request));
+    when(securityService.hasRole("CUSTOMER")).thenReturn(true);
+    when(securityService.getCurrentUserId()).thenReturn(actorId);
+    when(visitRepository.findByServiceRequest_ServiceRequestId(request.getServiceRequestId()))
+            .thenReturn(List.of());
+    when(serviceAssignmentRepository.findAllByServiceRequest_ServiceRequestIdAndStatus(
+            request.getServiceRequestId(), "ACTIVE"))
+            .thenReturn(List.of(legacyAssignment));
+    when(serviceRequestRepository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+    when(serviceAssignmentRepository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+    service.cancelRequest(request.getServiceRequestId(), "Customer cancellation");
+
+    assertThat(request.getStatus()).isEqualTo("CANCELLED");
+    assertThat(legacyAssignment.getStatus()).isEqualTo("CANCELLED");
+    assertThat(legacyAssignment.getUnassignedAt()).isNotNull();
+    assertThat(legacyAssignment.getUpdatedBy()).isEqualTo(actorId);
+    verify(serviceAssignmentRepository).save(legacyAssignment);
+}
+
+@Test
+void cancelRequest_blocksWhenVisitIsInProgressWithoutChangingRequestOrChildren() {
+    ServiceRequestEntity request = requestEntity();
+    request.setStatus("IN_PROGRESS");
+    AgentAssignmentEntity assignment = assignment();
+    assignment.setAssignmentStatus("IN_PROGRESS");
+    VisitEntity inProgress = visit(request, "IN_PROGRESS");
+    when(serviceRequestRepository.findByIdForUpdate(request.getServiceRequestId())).thenReturn(Optional.of(request));
+    when(securityService.hasRole("CUSTOMER")).thenReturn(true);
+    when(visitRepository.findByServiceRequest_ServiceRequestId(request.getServiceRequestId()))
+            .thenReturn(List.of(inProgress));
+
+    assertThatThrownBy(() -> service.cancelRequest(request.getServiceRequestId(), "Customer cancellation"))
+            .isInstanceOf(BusinessException.class)
+            .hasMessageContaining("visit is in progress");
+
+    assertThat(request.getStatus()).isEqualTo("IN_PROGRESS");
+    assertThat(assignment.getAssignmentStatus()).isEqualTo("IN_PROGRESS");
+    verify(serviceRequestRepository, never()).save(any());
+    verify(agentAssignmentRepository, never()).save(any());
+    verify(visitRepository, never()).save(any());
+    verify(statusHistoryRepository, never()).save(any());
+}
+
+@Test
+void cancelRequest_isIdempotentForAlreadyCancelledRequest() {
+    ServiceRequestEntity request = requestEntity();
+    request.setStatus("CANCELLED");
+    when(serviceRequestRepository.findByIdForUpdate(request.getServiceRequestId())).thenReturn(Optional.of(request));
+    when(securityService.hasRole("CUSTOMER")).thenReturn(true);
+    when(visitRepository.findByServiceRequest_ServiceRequestId(request.getServiceRequestId())).thenReturn(List.of());
+
+    ServiceRequestResponse response = service.cancelRequest(request.getServiceRequestId(), "Customer cancellation");
+
+    assertThat(response.getStatus()).isEqualTo("CANCELLED");
+    verify(serviceRequestRepository, never()).save(any());
+    verify(statusHistoryRepository, never()).save(any());
+}
+
+@Test
+void cancelRequest_rejectsMissingReasonWithoutPartialChanges() {
+    ServiceRequestEntity request = requestEntity();
+    when(serviceRequestRepository.findByIdForUpdate(request.getServiceRequestId())).thenReturn(Optional.of(request));
+    when(securityService.hasRole("CUSTOMER")).thenReturn(true);
+
+    assertThatThrownBy(() -> service.cancelRequest(request.getServiceRequestId(), " "))
+            .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("reason");
+
+    verify(visitRepository, never()).findByServiceRequest_ServiceRequestId(any());
+    verify(serviceRequestRepository, never()).save(any());
+    verify(statusHistoryRepository, never()).save(any());
+}
+
+@Test
+void cancelRequest_rejectsInvalidTransitionWithoutChangingChildren() {
+    ServiceRequestEntity request = requestEntity();
+    request.setStatus("PENDING_ASSIGNMENT");
+    when(serviceRequestRepository.findByIdForUpdate(request.getServiceRequestId())).thenReturn(Optional.of(request));
+    when(securityService.hasRole("CUSTOMER")).thenReturn(true);
+
+    assertThatThrownBy(() -> service.cancelRequest(request.getServiceRequestId(), "Customer cancellation"))
+            .isInstanceOf(BusinessException.class);
+
+    verify(visitRepository, never()).findByServiceRequest_ServiceRequestId(any());
+    verify(agentAssignmentRepository, never()).save(any());
+    verify(serviceRequestRepository, never()).save(any());
+    verify(statusHistoryRepository, never()).save(any());
+}
+
+@Test
+void cancelRequest_visitPersistenceFailurePreventsRequestAndAssignmentWrites() {
+    ServiceRequestEntity request = requestEntity();
+    request.setStatus("ASSIGNED");
+    VisitEntity scheduled = visit(request, "SCHEDULED");
+    when(serviceRequestRepository.findByIdForUpdate(request.getServiceRequestId())).thenReturn(Optional.of(request));
+    when(securityService.hasRole("CUSTOMER")).thenReturn(true);
+    when(visitRepository.findByServiceRequest_ServiceRequestId(request.getServiceRequestId()))
+            .thenReturn(List.of(scheduled));
+    when(visitRepository.save(scheduled)).thenThrow(new IllegalStateException("visit persistence failed"));
+
+    assertThatThrownBy(() -> service.cancelRequest(request.getServiceRequestId(), "Customer cancellation"))
+            .isInstanceOf(IllegalStateException.class).hasMessage("visit persistence failed");
+
+    assertThat(request.getStatus()).isEqualTo("ASSIGNED");
+    verify(agentAssignmentRepository, never()).save(any());
+    verify(serviceRequestRepository, never()).save(any());
+    verify(statusHistoryRepository, never()).save(any());
+}
+
+private VisitEntity visit(ServiceRequestEntity request, String status) {
+    VisitEntity visit = new VisitEntity();
+    visit.setVisitId(UUID.randomUUID());
+    visit.setServiceRequest(request);
+    visit.setStatus(status);
+    return visit;
 }
 
 @Test

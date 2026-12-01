@@ -22,6 +22,9 @@ public class ServiceConfigurationRequest {
     @NotNull private List<String> eligiblePropertyTypes;
     @NotNull private List<String> conditionalPropertyTypes;
     @NotNull @PositiveOrZero private BigDecimal basePrice;
+    @jakarta.validation.constraints.DecimalMin("0.00") @jakarta.validation.constraints.DecimalMax("100.00")
+    @jakarta.validation.constraints.Digits(integer = 3, fraction = 2)
+    private BigDecimal advancePaymentPercentage;
     @NotNull private Boolean activeFlag;
     @NotNull private Boolean requiresVisit;
     @NotNull private Boolean visitMandatory;
@@ -57,6 +60,8 @@ public class ServiceConfigurationRequest {
     public void setConditionalPropertyTypes(List<String> value) { conditionalPropertyTypes = value; }
     public BigDecimal getBasePrice() { return basePrice; }
     public void setBasePrice(BigDecimal value) { basePrice = value; }
+    public BigDecimal getAdvancePaymentPercentage() { return advancePaymentPercentage; }
+    public void setAdvancePaymentPercentage(BigDecimal value) { advancePaymentPercentage = value; }
     public Boolean getActiveFlag() { return activeFlag; }
     public void setActiveFlag(Boolean value) { activeFlag = value; }
     public Boolean getRequiresVisit() { return requiresVisit; }

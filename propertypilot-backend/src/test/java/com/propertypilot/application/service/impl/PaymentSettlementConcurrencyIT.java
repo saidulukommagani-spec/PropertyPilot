@@ -28,8 +28,14 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import javax.sql.DataSource;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -45,6 +51,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 /** Payment settlement replay, conflict and rollback checks against real PostgreSQL. */
 @Testcontainers
+@org.springframework.context.annotation.Import(DisableScheduledJobsTestConfiguration.class)
 @SpringBootTest(properties = {
         "spring.jpa.hibernate.ddl-auto=validate",
         "spring.flyway.enabled=true",
@@ -80,6 +87,8 @@ class PaymentSettlementConcurrencyIT {
     @Autowired private EntityManager entityManager;
     @Autowired private PaymentService paymentService;
     @Autowired private ObjectMapper objectMapper;
+    @Autowired private DataSource dataSource;
+    @Autowired private PlatformTransactionManager transactionManager;
 
     @MockitoBean private SecurityService securityService;
     @MockitoSpyBean private InvoiceRepository invoiceRepository;
@@ -176,6 +185,43 @@ class PaymentSettlementConcurrencyIT {
     }
 
     @Test
+    void concurrentSameEventIdWithConflictingFactsIsRejected() throws Exception {
+        Fixture fixture = createAdvanceFixture();
+        String eventId = "event-concurrent-collision-" + fixture.paymentId();
+        SettlementEvent canonical = new SettlementEvent(eventId, fixture.provider(), fixture.providerPaymentId(),
+                fixture.invoiceId(), new BigDecimal("300.00"), "INR", "SUCCEEDED",
+                OffsetDateTime.now().withNano(0), null);
+        SettlementEvent conflicting = new SettlementEvent(eventId, canonical.provider(),
+                canonical.providerPaymentId(), canonical.invoiceId(), new BigDecimal("299.00"),
+                canonical.currencyCode(), canonical.status(), canonical.settledAt(), canonical.failureReason());
+        Attempt[] outcomes = settleConflictingEventConcurrently(fixture, canonical, conflicting);
+        Attempt canonicalResult = outcomes[0];
+        Attempt conflictingResult = outcomes[1];
+        assertThat(canonicalResult.failure()).isNull();
+        assertThat(canonicalResult.response().getPaymentStatus()).isEqualTo(PaymentStatus.SUCCESS);
+        assertThat(conflictingResult.failure()).isInstanceOf(BusinessException.class);
+        assertThat(conflictingResult.failure().getMessage())
+                .isEqualTo("Settlement event id was already used with different payment facts");
+
+        assertThat(scalar("SELECT count(*) FROM payments WHERE payment_id = ? AND payment_status = 'SUCCESS' "
+                + "AND provider_event_id = ? AND amount = 300.00 AND settled_at IS NOT NULL",
+                fixture.paymentId(), eventId)).isEqualTo(1);
+        assertThat(scalar("SELECT coalesce(sum(amount), 0) FROM payments WHERE invoice_id = ? "
+                + "AND payment_status = 'SUCCESS' AND settled_at IS NOT NULL",
+                fixture.invoiceId())).isEqualTo(300L);
+        assertThat(jdbc.queryForObject("SELECT status FROM invoices WHERE invoice_id = ?", String.class,
+                fixture.invoiceId())).isEqualTo("DRAFT");
+        assertThat(jdbc.queryForObject("SELECT issued_at FROM invoices WHERE invoice_id = ?",
+                OffsetDateTime.class, fixture.invoiceId())).isNull();
+        assertThat(jdbc.queryForObject("SELECT status FROM service_requests WHERE service_request_id = ?",
+                String.class, fixture.serviceRequestId())).isEqualTo("PENDING_ASSIGNMENT");
+        assertThat(scalar("SELECT count(*) FROM service_request_status_history WHERE service_request_id = ?",
+                fixture.serviceRequestId())).isEqualTo(1);
+        assertThat(scalar("SELECT count(*) FROM agent_assignments WHERE service_request_id = ?",
+                fixture.serviceRequestId())).isZero();
+    }
+
+    @Test
     void invoiceWriteFailureRollsBackFlushedPaymentSettlement() {
         Fixture fixture = createFixture();
         SettlementEvent event = event(fixture, "event-rollback-" + fixture.paymentId(), "SUCCEEDED", null);
@@ -208,6 +254,103 @@ class PaymentSettlementConcurrencyIT {
             return Optional.ofNullable(entityManager.find(InvoiceEntity.class, requestedId,
                     LockModeType.PESSIMISTIC_WRITE));
         }).when(invoiceRepository).findByIdForUpdate(any(UUID.class));
+    }
+
+    private Attempt[] settleConflictingEventConcurrently(Fixture fixture, SettlementEvent canonical,
+                                                           SettlementEvent conflicting) throws Exception {
+        long advisoryKey = UUID.randomUUID().getMostSignificantBits();
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String functionName = "test_pause_payment_update_" + suffix;
+        String triggerName = "trg_test_pause_payment_update_" + suffix;
+        String canonicalApplicationName = "pp-canonical-" + suffix.substring(0, 12);
+        String conflictingApplicationName = "pp-conflict-" + suffix.substring(0, 12);
+        jdbc.execute("CREATE FUNCTION " + functionName + "() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+                + "PERFORM pg_advisory_xact_lock(" + advisoryKey + "::bigint); RETURN NEW; END; $$");
+        jdbc.execute("CREATE TRIGGER " + triggerName + " BEFORE UPDATE ON payments FOR EACH ROW WHEN (NEW.payment_id = '"
+                + fixture.paymentId() + "'::uuid) EXECUTE FUNCTION " + functionName + "()");
+
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        Future<Attempt> canonicalFuture = null;
+        Future<Attempt> conflictingFuture = null;
+        boolean advisoryLockHeld = false;
+        try (Connection coordinator = dataSource.getConnection()) {
+            try {
+                try (PreparedStatement lock = coordinator.prepareStatement("SELECT pg_advisory_lock(?)")) {
+                    lock.setLong(1, advisoryKey);
+                    lock.execute();
+                    advisoryLockHeld = true;
+                }
+
+                canonicalFuture = workers.submit(() -> settleInNamedTransaction(serialize(canonical),
+                        canonicalApplicationName));
+                awaitBlockedActivity(canonicalApplicationName, "advisory", "update payments");
+
+                conflictingFuture = workers.submit(() -> settleInNamedTransaction(serialize(conflicting),
+                        conflictingApplicationName));
+                awaitBlockedActivity(conflictingApplicationName, null, "invoices");
+
+                releaseAdvisoryLock(coordinator, advisoryKey);
+                advisoryLockHeld = false;
+                return new Attempt[] {
+                        canonicalFuture.get(60, TimeUnit.SECONDS),
+                        conflictingFuture.get(60, TimeUnit.SECONDS)
+                };
+            } finally {
+                if (advisoryLockHeld) {
+                    releaseAdvisoryLock(coordinator, advisoryKey);
+                }
+            }
+        } finally {
+            workers.shutdownNow();
+            if (!workers.awaitTermination(30, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Webhook concurrency workers did not terminate");
+            }
+            jdbc.execute("DROP TRIGGER IF EXISTS " + triggerName + " ON payments");
+            jdbc.execute("DROP FUNCTION IF EXISTS " + functionName + "()");
+        }
+    }
+
+    private Attempt settleInNamedTransaction(String body, String applicationName) {
+        try {
+            PaymentResponse response = new TransactionTemplate(transactionManager).execute(transaction -> {
+                jdbc.queryForObject("SELECT set_config('application_name', ?, true)", String.class, applicationName);
+                return paymentService.confirmSettlement(body, sign(body));
+            });
+            return new Attempt(response, null);
+        } catch (Throwable failure) {
+            return new Attempt(null, failure);
+        }
+    }
+
+    private void awaitBlockedActivity(String applicationName, String waitEvent, String queryFragment)
+            throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        String normalizedFragment = queryFragment.toLowerCase(java.util.Locale.ROOT);
+        String waitEventFilter = waitEvent == null ? "" : waitEvent;
+        while (System.nanoTime() < deadline) {
+            Boolean found = jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                            + "WHERE application_name = ? AND state = 'active' AND wait_event_type = 'Lock' "
+                            + "AND (? = '' OR wait_event = ?) AND lower(query) LIKE ?)",
+                    Boolean.class, applicationName, waitEventFilter, waitEventFilter,
+                    "%" + normalizedFragment + "%");
+            if (Boolean.TRUE.equals(found)) {
+                return;
+            }
+            Thread.sleep(25);
+        }
+        throw new AssertionError("Timed out waiting for " + applicationName + " to block at " + queryFragment
+                + (waitEvent == null ? "" : " (" + waitEvent + ")"));
+    }
+
+    private void releaseAdvisoryLock(Connection connection, long advisoryKey) throws SQLException {
+        try (PreparedStatement unlock = connection.prepareStatement("SELECT pg_advisory_unlock(?)")) {
+            unlock.setLong(1, advisoryKey);
+            try (ResultSet result = unlock.executeQuery()) {
+                if (!result.next() || !result.getBoolean(1)) {
+                    throw new IllegalStateException("Test coordination advisory lock was not held");
+                }
+            }
+        }
     }
 
     private void installPaymentUpdateObserver() {
@@ -259,7 +402,56 @@ class PaymentSettlementConcurrencyIT {
         jdbc.update("INSERT INTO payments (payment_id, customer_id, invoice_id, provider, provider_payment_id, idempotency_key, currency_code, amount, payment_status, payment_date, entity_type, entity_id) VALUES (?, ?, ?, 'TEST_PROVIDER', ?, ?, 'INR', 100.00, 'PENDING', CURRENT_TIMESTAMP, 'SERVICE_REQUEST', ?)",
                 paymentId, customerId, invoiceId, providerPaymentId.toString(), "payment-race-idem-" + paymentId,
                 UUID.randomUUID());
-        return new Fixture(customerId, invoiceId, paymentId, "TEST_PROVIDER", providerPaymentId.toString());
+        return new Fixture(customerId, invoiceId, paymentId, "TEST_PROVIDER", providerPaymentId.toString(), null);
+    }
+
+    private Fixture createAdvanceFixture() {
+        UUID userId = UUID.randomUUID();
+        UUID customerId = UUID.randomUUID();
+        UUID propertyId = UUID.randomUUID();
+        UUID serviceId = UUID.randomUUID();
+        UUID quoteId = UUID.randomUUID();
+        UUID requestId = UUID.randomUUID();
+        UUID invoiceId = UUID.randomUUID();
+        UUID paymentId = UUID.randomUUID();
+        String providerPaymentId = "advance-race-" + paymentId;
+
+        jdbc.update("INSERT INTO users (user_id, full_name, email, password_hash, status) "
+                        + "VALUES (?, 'Advance Race Customer', ?, 'test-only-hash', 'ACTIVE')",
+                userId, "payment-advance-race-" + userId + "@example.test");
+        jdbc.update("INSERT INTO customers (customer_id, user_id, customer_type, status) "
+                        + "VALUES (?, ?, 'INDIVIDUAL', 'ACTIVE')", customerId, userId);
+        jdbc.update("INSERT INTO properties (property_id, customer_id, title, property_type, listing_status, status) "
+                        + "VALUES (?, ?, 'Advance Race Property', 'HOUSE', 'DRAFT', 'AVAILABLE')",
+                propertyId, customerId);
+        jdbc.update("INSERT INTO services (service_id, service_code, service_name, category, base_price, active_flag, "
+                        + "requires_visit, visit_mandatory, requires_before_photo, requires_after_photo, "
+                        + "requires_signature, requires_document_upload, requires_gps, billable, advance_payment_percentage) "
+                        + "VALUES (?, ?, 'Advance Race Service', 'INSPECTION', 1000, TRUE, FALSE, FALSE, "
+                        + "FALSE, FALSE, FALSE, FALSE, FALSE, TRUE, 30.00)",
+                serviceId, "ADVANCE_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase());
+        jdbc.update("INSERT INTO pricing_estimates (pricing_estimate_id, customer_id, property_id, service_id, "
+                        + "subtotal, discount_amount, tax_amount, total_amount, currency_code, calculation_snapshot, "
+                        + "status, expires_at, advance_payment_percentage, required_advance_amount) "
+                        + "VALUES (?, ?, ?, ?, 1000, 0, 0, 1000, 'INR', '{}'::jsonb, 'ACCEPTED', "
+                        + "CURRENT_TIMESTAMP + INTERVAL '1 day', 30, 300)",
+                quoteId, customerId, propertyId, serviceId);
+        jdbc.update("INSERT INTO service_requests (service_request_id, customer_id, property_id, service_id, "
+                        + "pricing_estimate_id, request_type, priority, status, requested_at, amount, description) "
+                        + "VALUES (?, ?, ?, ?, ?, 'ADVANCE_RACE', 'MEDIUM', 'PENDING_PAYMENT', "
+                        + "CURRENT_TIMESTAMP, 1000, 'Concurrent event conflict test')",
+                requestId, customerId, propertyId, serviceId, quoteId);
+        jdbc.update("INSERT INTO invoices (invoice_id, customer_id, invoice_number, currency_code, invoice_amount, "
+                        + "tax_amount, status, issued_at, entity_type, entity_id, invoice_type, description) "
+                        + "VALUES (?, ?, ?, 'INR', 1000, 0, 'DRAFT', NULL, 'SERVICE_REQUEST', ?, "
+                        + "'SERVICE_CHARGE', 'Advance race test invoice')",
+                invoiceId, customerId, "ADV-RACE-" + invoiceId, requestId);
+        jdbc.update("INSERT INTO payments (payment_id, customer_id, invoice_id, provider, provider_payment_id, "
+                        + "idempotency_key, currency_code, amount, payment_status, payment_date, entity_type, entity_id) "
+                        + "VALUES (?, ?, ?, 'TEST_PROVIDER', ?, ?, 'INR', 300, 'PENDING', CURRENT_TIMESTAMP, "
+                        + "'SERVICE_REQUEST', ?)",
+                paymentId, customerId, invoiceId, providerPaymentId, "payment-advance-race-" + paymentId, requestId);
+        return new Fixture(customerId, invoiceId, paymentId, "TEST_PROVIDER", providerPaymentId, requestId);
     }
 
     private SettlementEvent event(Fixture fixture, String eventId, String status, String failureReason) {
@@ -296,7 +488,8 @@ class PaymentSettlementConcurrencyIT {
         return current;
     }
 
-    private record Fixture(UUID customerId, UUID invoiceId, UUID paymentId, String provider, String providerPaymentId) { }
+    private record Fixture(UUID customerId, UUID invoiceId, UUID paymentId, String provider, String providerPaymentId,
+                           UUID serviceRequestId) { }
     private record SettlementEvent(String eventId, String provider, String providerPaymentId, UUID invoiceId,
                                    BigDecimal amount, String currencyCode, String status,
                                    OffsetDateTime settledAt, String failureReason) { }

@@ -23,6 +23,21 @@ public interface PaymentRepository
 
         Optional<PaymentEntity> findByProviderAndProviderPaymentId(String provider, String providerPaymentId);
 
+        Optional<PaymentEntity> findByIdempotencyKey(String idempotencyKey);
+
+        @Query("select p.invoice.invoiceId from PaymentEntity p where p.paymentId = :paymentId")
+        Optional<UUID> findInvoiceIdByPaymentId(@Param("paymentId") UUID paymentId);
+
+        @EntityGraph(attributePaths = {"invoice", "invoice.customer", "customer", "customer.user"})
+        @Query("select p from PaymentEntity p where p.paymentId = :paymentId")
+        Optional<PaymentEntity> findByPaymentIdWithInvoiceAndCustomer(@Param("paymentId") UUID paymentId);
+
+        Optional<PaymentEntity> findByProviderAndProviderOrderId(String provider, String providerOrderId);
+
+        @Lock(LockModeType.PESSIMISTIC_WRITE)
+        @Query("select p from PaymentEntity p where p.paymentId = :paymentId")
+        Optional<PaymentEntity> findByPaymentIdForUpdate(@Param("paymentId") UUID paymentId);
+
         @Query("select p.invoice.invoiceId from PaymentEntity p where p.provider = :provider and p.providerPaymentId = :providerPaymentId")
         Optional<UUID> findInvoiceIdByProviderAndProviderPaymentId(
                 @Param("provider") String provider,
@@ -51,6 +66,10 @@ public interface PaymentRepository
                 List<PaymentEntity>
 findByInvoice_InvoiceId(
         UUID invoiceId);
+
+        @Query("select max(p.settledAt) from PaymentEntity p where p.invoice.invoiceId = :invoiceId and p.paymentStatus = :status and p.settledAt is not null")
+        Optional<java.time.OffsetDateTime> findLatestSettlementTime(
+                @Param("invoiceId") UUID invoiceId, @Param("status") PaymentStatus status);
 
         long count();
         long countByPaymentStatus(PaymentStatus paymentStatus);

@@ -16,6 +16,7 @@ import com.propertypilot.infrastructure.persistence.repository.InvoiceRepository
 import com.propertypilot.infrastructure.persistence.repository.PaymentRepository;
 import com.propertypilot.infrastructure.persistence.repository.CustomerSubscriptionRepository;
 import com.propertypilot.infrastructure.persistence.repository.SubscriptionPlanVersionRepository;
+import com.propertypilot.infrastructure.persistence.repository.ServiceRequestRepository;
 import com.propertypilot.infrastructure.persistence.entity.CustomerSubscriptionEntity;
 import com.propertypilot.infrastructure.persistence.entity.SubscriptionPlanEntity;
 import com.propertypilot.infrastructure.persistence.entity.SubscriptionPlanVersionEntity;
@@ -63,6 +64,7 @@ class BillingServiceImplTest {
     @Mock private CustomerSubscriptionRepository customerSubscriptionRepository;
 
     @Mock private SubscriptionPlanVersionRepository planVersionRepository;
+    @Mock private ServiceRequestRepository serviceRequestRepository;
 
     @Mock
     private PaymentSettlementVerifier settlementVerifier;
@@ -281,6 +283,7 @@ class BillingServiceImplTest {
         assertThat(response.getInvoiceAmount()).isEqualByComparingTo("100.00");
         assertThat(response.getTaxAmount()).isEqualByComparingTo("18.00");
         assertThat(response.getStatus()).isEqualTo(InvoiceStatus.DRAFT);
+        assertThat(response.getIssuedAt()).isNull();
         assertThat(response.getDescription()).isEqualTo("Property inspection service");
         assertThat(response.getDescription()).doesNotContain(requestId.toString());
         verify(dealRepository, never()).save(any());

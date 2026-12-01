@@ -17,6 +17,7 @@ public record ServiceConfigurationResponse(
         List<String> eligiblePropertyTypes,
         List<String> conditionalPropertyTypes,
         BigDecimal basePrice,
+        BigDecimal advancePaymentPercentage,
         Boolean activeFlag,
         Boolean requiresVisit,
         Boolean visitMandatory,

@@ -3,7 +3,11 @@ package com.propertypilot.web.controller;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.propertypilot.application.dto.CreatePaymentRequest;
 import com.propertypilot.application.dto.PaymentSettlementEvent;
+import com.propertypilot.application.service.PaymentProviderGateway;
+import com.propertypilot.application.service.ServiceRequestService;
 import com.propertypilot.application.service.impl.PaymentServiceImpl;
+import com.propertypilot.application.service.impl.PaymentIntentCoordinator;
+import com.propertypilot.application.service.impl.PaymentSettlementCoordinator;
 import com.propertypilot.config.PasswordConfig;
 import com.propertypilot.config.SecurityConfig;
 import com.propertypilot.config.OpenApiConfig;
@@ -74,7 +78,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @EnableConfigurationProperties(SpringDocConfigProperties.class)
 @Import({SecurityConfig.class, PasswordConfig.class, JwtAuthenticationFilter.class,
         GlobalExceptionHandler.class, OpenApiConfig.class, PaymentServiceImpl.class, SecurityService.class,
-        PaymentSettlementVerifier.class, SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class,
+        PaymentIntentCoordinator.class, PaymentSettlementCoordinator.class, PaymentSettlementVerifier.class, SpringDocConfiguration.class, SpringDocWebMvcConfiguration.class,
         MultipleOpenApiSupportConfiguration.class})
 class PaymentHttpSecurityTest {
     private static final String TEST_SECRET = "payment-http-test-secret-with-more-than-32-bytes";
@@ -87,6 +91,8 @@ class PaymentHttpSecurityTest {
     @MockitoBean private JwtService jwtService;
     @MockitoBean private CustomUserDetailsService customUserDetailsService;
     @MockitoBean private PaymentRepository paymentRepository;
+    @MockitoBean private PaymentProviderGateway paymentProviderGateway;
+    @MockitoBean private ServiceRequestService serviceRequestService;
     @MockitoBean private InvoiceRepository invoiceRepository;
     @MockitoBean private CustomerSubscriptionRepository customerSubscriptionRepository;
     @MockitoBean private UserRepository userRepository;
@@ -146,6 +152,10 @@ class PaymentHttpSecurityTest {
         mockMvc.perform(post("/api/payments/invoice/{id}", invoiceId)
                 .contentType(MediaType.APPLICATION_JSON).content("{}"))
                 .andExpect(status().isUnauthorized());
+        mockMvc.perform(post("/api/payments/{id}/razorpay-confirmation", paymentId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"razorpayOrderId\":\"order\",\"razorpayPaymentId\":\"pay\",\"razorpaySignature\":\"sig\"}"))
+                .andExpect(status().isUnauthorized());
         verify(paymentRepository, never()).findById(any());
     }
 
@@ -174,6 +184,7 @@ class PaymentHttpSecurityTest {
         CreatePaymentRequest request = new CreatePaymentRequest();
         request.setAmount(new BigDecimal("100.00"));
         request.setPaymentMethod(PaymentMethod.UPI);
+        request.setIdempotencyKey("cross-customer-payment-" + invoiceId);
         request.setProvider("TestPay");
         request.setProviderPaymentId("provider-payment-2");
 
@@ -182,6 +193,47 @@ class PaymentHttpSecurityTest {
                         .content(objectMapper.writeValueAsBytes(request)))
                 .andExpect(status().isForbidden());
         verify(paymentRepository, never()).saveAndFlush(any());
+    }
+
+    @Test
+    @WithMockUser(username = CUSTOMER_A, roles = "CUSTOMER")
+    void customerCannotConfirmAnotherCustomersRazorpayPayment() throws Exception {
+        payment.setProvider("RAZORPAY");
+        payment.setProviderOrderId("order-owned-by-b");
+        payment.setProviderOrderStatus(com.propertypilot.domain.enums.ProviderOrderStatus.READY);
+        when(paymentRepository.findByPaymentIdWithInvoiceAndCustomer(paymentId)).thenReturn(Optional.of(payment));
+        mockMvc.perform(post("/api/payments/{id}/razorpay-confirmation", paymentId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"razorpayOrderId\":\"order-owned-by-b\",\"razorpayPaymentId\":\"pay-b\",\"razorpaySignature\":\"sig\"}"))
+                .andExpect(status().isForbidden());
+        verify(paymentProviderGateway, never()).fetchPayment(any());
+    }
+
+    @Test
+    @WithMockUser(username = CUSTOMER_A, roles = "CUSTOMER")
+    void customerCanConfirmOwnRazorpayPaymentThroughVerifiedProviderFacts() throws Exception {
+        invoice.setCustomer(customerA);
+        payment.setCustomer(customerA);
+        payment.setProvider("RAZORPAY");
+        payment.setProviderPaymentId(null);
+        payment.setProviderOrderId("order-owned-by-a");
+        payment.setProviderOrderStatus(com.propertypilot.domain.enums.ProviderOrderStatus.READY);
+        when(paymentRepository.findByPaymentIdWithInvoiceAndCustomer(paymentId)).thenReturn(Optional.of(payment));
+        when(paymentProviderGateway.verifyCheckoutSignature("order-owned-by-a", "pay-a", "sig")).thenReturn(true);
+        when(paymentProviderGateway.fetchPayment("pay-a")).thenReturn(new PaymentProviderGateway.ProviderPayment(
+                "pay-a", "order-owned-by-a", 10000, "INR", "captured", true, "upi"));
+        when(invoiceRepository.findByIdForUpdate(invoiceId)).thenReturn(Optional.of(invoice));
+        when(paymentRepository.findInvoiceIdByPaymentId(paymentId)).thenReturn(Optional.of(invoiceId));
+        when(paymentRepository.findByPaymentIdForUpdate(paymentId)).thenReturn(Optional.of(payment));
+        when(paymentRepository.sumVerifiedSettledAmountByInvoiceAndCurrency(invoiceId, PaymentStatus.SUCCESS, "INR"))
+                .thenReturn(BigDecimal.ZERO);
+        when(paymentRepository.saveAndFlush(payment)).thenReturn(payment);
+        mockMvc.perform(post("/api/payments/{id}/razorpay-confirmation", paymentId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"razorpayOrderId\":\"order-owned-by-a\",\"razorpayPaymentId\":\"pay-a\",\"razorpaySignature\":\"sig\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.outcome").value("SUCCESS"));
+        assertThat(payment.getPaymentStatus()).isEqualTo(PaymentStatus.SUCCESS);
+        assertThat(payment.getProviderPaymentMethod()).isEqualTo("UPI");
     }
 
     @Test

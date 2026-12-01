@@ -14,6 +14,11 @@ public interface ServiceAssignmentRepository
     findByServiceRequest_ServiceRequestIdOrderByAssignedAtDesc(
             UUID serviceRequestId);
 
+    List<ServiceAssignmentEntity>
+    findAllByServiceRequest_ServiceRequestIdAndStatus(
+            UUID serviceRequestId,
+            String status);
+
     Optional<ServiceAssignmentEntity>
     findFirstByServiceRequest_ServiceRequestIdAndStatusOrderByAssignedAtDesc(
             UUID serviceRequestId,

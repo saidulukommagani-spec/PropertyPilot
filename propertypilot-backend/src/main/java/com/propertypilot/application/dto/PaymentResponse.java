@@ -35,6 +35,12 @@ public class PaymentResponse {
     private String provider;
 
     private String providerPaymentId;
+    private String checkoutUrl;
+    private String providerOrderId;
+    private String providerOrderStatus;
+    private Long amountMinorUnits;
+    private String publicKeyId;
+    private String providerPaymentMethod;
 
     private OffsetDateTime paymentDate;
     private OffsetDateTime settledAt;
@@ -119,6 +125,19 @@ public class PaymentResponse {
         this.providerPaymentId =
                 providerPaymentId;
     }
+
+    public String getCheckoutUrl() { return checkoutUrl; }
+    public void setCheckoutUrl(String checkoutUrl) { this.checkoutUrl = checkoutUrl; }
+    public String getProviderOrderId() { return providerOrderId; }
+    public void setProviderOrderId(String providerOrderId) { this.providerOrderId = providerOrderId; }
+    public String getProviderOrderStatus() { return providerOrderStatus; }
+    public void setProviderOrderStatus(String providerOrderStatus) { this.providerOrderStatus = providerOrderStatus; }
+    public Long getAmountMinorUnits() { return amountMinorUnits; }
+    public void setAmountMinorUnits(Long amountMinorUnits) { this.amountMinorUnits = amountMinorUnits; }
+    public String getPublicKeyId() { return publicKeyId; }
+    public void setPublicKeyId(String publicKeyId) { this.publicKeyId = publicKeyId; }
+    public String getProviderPaymentMethod() { return providerPaymentMethod; }
+    public void setProviderPaymentMethod(String providerPaymentMethod) { this.providerPaymentMethod = providerPaymentMethod; }
 
     public OffsetDateTime getPaymentDate() {
         return paymentDate;

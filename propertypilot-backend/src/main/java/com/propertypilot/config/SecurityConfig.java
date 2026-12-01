@@ -120,7 +120,13 @@ http
                                 "/api/v1/users"
                         ).permitAll()
 
-                        // The provider webhook authenticates using its signed raw payload.
+                        // Razorpay ingress authenticates using its signed raw payload.
+                        .requestMatchers(
+                                HttpMethod.POST,
+                                "/api/payments/razorpay/webhook"
+                        ).permitAll()
+
+                        // The generic settlement contract uses its independent signature verifier.
                         .requestMatchers(
                                 HttpMethod.POST,
                                 "/api/payments/settlement"

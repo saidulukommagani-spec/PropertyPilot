@@ -71,6 +71,7 @@ class PricingEngineServiceImplTest {
         service.setServiceId(serviceId);
         service.setActiveFlag(true);
         service.setBillable(true);
+        service.setAdvancePaymentPercentage(new BigDecimal("30.00"));
         when(security.getCurrentCustomer()).thenReturn(customer);
         when(properties.findById(propertyId)).thenReturn(Optional.of(property));
         when(services.findById(serviceId)).thenReturn(Optional.of(service));
@@ -108,6 +109,8 @@ class PricingEngineServiceImplTest {
         var response = engine.calculateCustomerEstimate(request);
 
         assertThat(response.getTravelDistanceKm()).isEqualByComparingTo("12.345");
+        assertThat(response.getAdvancePaymentPercentage()).isEqualByComparingTo("30.00");
+        assertThat(response.getRequiredAdvanceAmount()).isEqualByComparingTo("30.00");
         assertThat(request.getOneWayDistanceKm()).isEqualTo(12.345d);
         assertThat(request.getVendorCost()).isEqualByComparingTo("100.00");
         verify(security).getCurrentCustomer();

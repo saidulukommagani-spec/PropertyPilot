@@ -31,6 +31,8 @@ public interface BillingService {
 
     InvoiceResponse createInvoiceFromCompletedServiceRequest(ServiceRequestEntity request);
 
+    InvoiceResponse createInvoiceForAcceptedServiceRequest(ServiceRequestEntity request);
+
     InvoiceResponse createSubscriptionRenewalInvoice(
             UUID customerSubscriptionId, LocalDate periodStart, LocalDate periodEnd);
 

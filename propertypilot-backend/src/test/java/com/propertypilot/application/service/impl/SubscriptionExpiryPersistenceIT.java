@@ -31,6 +31,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 /** Database-backed expiry boundary and scheduler persistence checks. */
 @Testcontainers
+@org.springframework.context.annotation.Import(DisableScheduledJobsTestConfiguration.class)
 @SpringBootTest(properties = {
         "spring.jpa.hibernate.ddl-auto=validate",
         "spring.flyway.enabled=true",

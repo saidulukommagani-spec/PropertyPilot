@@ -59,6 +59,12 @@ public class PricingEstimateEntity extends AuditableEntity {
     )
     private BigDecimal totalAmount;
 
+    @Column(name = "advance_payment_percentage", precision = 5, scale = 2)
+    private BigDecimal advancePaymentPercentage;
+
+    @Column(name = "required_advance_amount", precision = 15, scale = 2)
+    private BigDecimal requiredAdvanceAmount;
+
     @JdbcTypeCode(SqlTypes.CHAR)
     @Column(
             name = "currency_code",
@@ -178,6 +184,11 @@ public class PricingEstimateEntity extends AuditableEntity {
     public BigDecimal getTotalAmount() {
         return totalAmount;
     }
+
+    public BigDecimal getAdvancePaymentPercentage() { return advancePaymentPercentage; }
+    public void setAdvancePaymentPercentage(BigDecimal value) { this.advancePaymentPercentage = value; }
+    public BigDecimal getRequiredAdvanceAmount() { return requiredAdvanceAmount; }
+    public void setRequiredAdvanceAmount(BigDecimal value) { this.requiredAdvanceAmount = value; }
 
     public void setTotalAmount(
             BigDecimal totalAmount) {

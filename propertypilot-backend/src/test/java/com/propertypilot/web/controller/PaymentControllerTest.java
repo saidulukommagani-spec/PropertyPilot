@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import com.propertypilot.application.dto.CreatePaymentRequest;
 import com.propertypilot.application.dto.PaymentResponse;
+import com.propertypilot.application.dto.RazorpayCheckoutConfirmationRequest;
+import com.propertypilot.application.dto.RazorpayCheckoutConfirmationResponse;
 import com.propertypilot.application.service.PaymentService;
 
 import com.propertypilot.domain.enums.PaymentMethod;
@@ -76,8 +78,7 @@ class PaymentControllerTest
 
         request.setPaymentMethod(
                 PaymentMethod.UPI);
-        request.setProvider("PhonePe");
-        request.setProviderPaymentId("TXN123456789");
+        request.setIdempotencyKey("payment-controller-test-" + invoiceId);
 
         when(paymentService
                 .recordPayment(
@@ -100,7 +101,21 @@ class PaymentControllerTest
     }
 
     @Test
-    void recordPaymentRequiresProviderReference()
+    void razorpayConfirmationReturnsVerifiedOutcome() throws Exception {
+        UUID paymentId = UUID.randomUUID();
+        RazorpayCheckoutConfirmationRequest request = new RazorpayCheckoutConfirmationRequest(
+                "order_123", "pay_123", "a".repeat(64));
+        when(paymentService.confirmRazorpayCheckout(eq(paymentId), any())).thenReturn(
+                new RazorpayCheckoutConfirmationResponse(RazorpayCheckoutConfirmationResponse.Outcome.SUCCESS,
+                        buildResponse()));
+        mockMvc.perform(post("/api/payments/{paymentId}/razorpay-confirmation", paymentId)
+                        .contentType(MediaType.APPLICATION_JSON).content(objectMapper.writeValueAsString(request)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.outcome").value("SUCCESS"));
+    }
+
+    @Test
+    void recordPaymentRequiresIdempotencyKey()
             throws Exception {
         UUID invoiceId = UUID.randomUUID();
         CreatePaymentRequest request = new CreatePaymentRequest();
@@ -110,7 +125,8 @@ class PaymentControllerTest
         mockMvc.perform(post("/api/payments/invoice/{invoiceId}", invoiceId)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(request)))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Validation failed"));
     }
 
     @Test

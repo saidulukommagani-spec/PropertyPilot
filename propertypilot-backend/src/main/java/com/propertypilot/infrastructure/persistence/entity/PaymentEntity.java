@@ -9,6 +9,7 @@ import java.util.UUID;
 import com.propertypilot.domain.enums.BillingEntityType;
 import com.propertypilot.domain.enums.PaymentMethod;
 import com.propertypilot.domain.enums.PaymentStatus;
+import com.propertypilot.domain.enums.ProviderOrderStatus;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 
@@ -39,6 +40,19 @@ public class PaymentEntity extends AuditableEntity {
 
     @Column(name = "provider_payment_id")
     private String providerPaymentId;
+
+    @Column(name = "provider_payment_method", length = 80)
+    private String providerPaymentMethod;
+
+    @Column(name = "provider_order_id", length = 255)
+    private String providerOrderId;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "provider_order_status", nullable = false, length = 24)
+    private ProviderOrderStatus providerOrderStatus = ProviderOrderStatus.NOT_APPLICABLE;
+
+    @Column(name = "provider_checkout_url", columnDefinition = "text")
+    private String providerCheckoutUrl;
 
     @Column(name = "provider_event_id", unique = true, length = 160)
     private String providerEventId;
@@ -122,6 +136,16 @@ public String getProviderPaymentId() {
 public void setProviderPaymentId(String providerPaymentId) {
     this.providerPaymentId = providerPaymentId;
 }
+public String getProviderPaymentMethod() { return providerPaymentMethod; }
+public void setProviderPaymentMethod(String providerPaymentMethod) { this.providerPaymentMethod = providerPaymentMethod; }
+
+public String getProviderOrderId() { return providerOrderId; }
+public void setProviderOrderId(String providerOrderId) { this.providerOrderId = providerOrderId; }
+public ProviderOrderStatus getProviderOrderStatus() { return providerOrderStatus; }
+public void setProviderOrderStatus(ProviderOrderStatus providerOrderStatus) { this.providerOrderStatus = providerOrderStatus; }
+
+public String getProviderCheckoutUrl() { return providerCheckoutUrl; }
+public void setProviderCheckoutUrl(String value) { this.providerCheckoutUrl = value; }
 
 public String getProviderEventId() { return providerEventId; }
 public void setProviderEventId(String providerEventId) { this.providerEventId = providerEventId; }

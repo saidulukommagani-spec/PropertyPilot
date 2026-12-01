@@ -6,6 +6,7 @@ import java.time.OffsetDateTime;
 import com.propertypilot.application.dto.AdminAssignServiceRequestRequest;
 import com.propertypilot.application.dto.AdminServiceRequestDetailsResponse;
 import com.propertypilot.application.dto.AdminServiceRequestStatusUpdateRequest;
+import com.propertypilot.application.dto.ServiceRequestResponse;
 import com.propertypilot.application.dto.DocumentCreateRequest;
 import com.propertypilot.application.dto.DocumentProcurementRequest;
 import com.propertypilot.application.dto.DocumentProcurementStatusUpdateRequest;
@@ -21,6 +22,7 @@ import com.propertypilot.infrastructure.persistence.entity.ServiceAssignmentEnti
 import com.propertypilot.infrastructure.persistence.entity.ServiceRequestEntity;
 import com.propertypilot.infrastructure.persistence.entity.ServiceRequestStatusHistoryEntity;
 import com.propertypilot.infrastructure.persistence.entity.UserEntity;
+import com.propertypilot.application.service.ServiceRequestService;
 import com.propertypilot.infrastructure.persistence.repository.AgentRepository;
 import com.propertypilot.infrastructure.persistence.repository.AgentAssignmentRepository;
 import com.propertypilot.infrastructure.persistence.repository.DocumentRepository;
@@ -82,6 +84,9 @@ AgentAssignmentRepository agentAssignmentRepository;
 
 @Mock
 UserRepository userRepository;
+
+@Mock
+ServiceRequestService serviceRequestService;
 
     @InjectMocks DocumentServiceImpl service;
 
@@ -212,6 +217,11 @@ void updateDocumentProcurementStatus_completed() {
 
     when(securityService.isAdmin())
             .thenReturn(true);
+    doAnswer(invocation -> {
+        request.setStatus("COMPLETED");
+        request.setCompletedAt(Instant.now());
+        return null;
+    }).when(serviceRequestService).completeRequestAfterAdminReview(id, null);
 
     DocumentProcurementStatusUpdateRequest dto =
             new DocumentProcurementStatusUpdateRequest();
@@ -226,27 +236,16 @@ void updateDocumentProcurementStatus_completed() {
     assertThat(response.getStatus())
             .isEqualTo("COMPLETED");
 
-    assertThat(request.getCompletedAt())
-            .isNotNull();
-
-    verify(serviceRequestRepository)
-            .save(request);
-
-    verify(serviceRequestStatusHistoryRepository)
-            .save(any());
+    verify(serviceRequestService)
+            .completeRequestAfterAdminReview(id, null);
+    verify(serviceRequestRepository, never()).save(any());
+    verify(serviceRequestStatusHistoryRepository, never()).save(any());
 }
 
 @Test
 void updateDocumentProcurementStatus_cancelledWithoutReason() {
 
     UUID id = UUID.randomUUID();
-
-    ServiceRequestEntity request =
-            serviceRequest(
-                    "UNDER_REVIEW");
-
-    when(serviceRequestRepository.findById(id))
-            .thenReturn(Optional.of(request));
 
     when(securityService.isAdmin())
             .thenReturn(true);
@@ -270,13 +269,6 @@ void updateDocumentProcurementStatus_cancelledWithoutReason() {
 void updateDocumentProcurementStatus_requiresAdmin() {
 
     UUID id = UUID.randomUUID();
-
-    ServiceRequestEntity request =
-            serviceRequest(
-                    "UNDER_REVIEW");
-
-    when(serviceRequestRepository.findById(id))
-            .thenReturn(Optional.of(request));
 
     when(securityService.isAdmin())
             .thenReturn(false);
@@ -938,6 +930,11 @@ void updateAdminServiceRequestStatus_completed() {
     doNothing()
             .when(securityService)
             .validateAdminAccess();
+    doAnswer(invocation -> {
+        request.setStatus("COMPLETED");
+        request.setCompletedAt(Instant.now());
+        return null;
+    }).when(serviceRequestService).completeRequestAfterAdminReview(id, null);
 
     AdminServiceRequestStatusUpdateRequest dto =
             new AdminServiceRequestStatusUpdateRequest();
@@ -955,8 +952,10 @@ void updateAdminServiceRequestStatus_completed() {
     assertThat(response.getStatus())
             .isEqualTo("COMPLETED");
 
-    verify(serviceRequestStatusHistoryRepository)
-            .save(any());
+    verify(serviceRequestService)
+            .completeRequestAfterAdminReview(id, null);
+    verify(serviceRequestRepository, never()).save(request);
+    verify(serviceRequestStatusHistoryRepository, never()).save(any());
 }
 
 @Test
@@ -971,33 +970,13 @@ void assignServiceRequest_success() {
     ServiceRequestEntity request =
             adminServiceRequest("PENDING_ASSIGNMENT");
 
-    when(serviceRequestRepository.findById(
-            serviceRequestId))
-            .thenReturn(Optional.of(request));
-
     doNothing()
             .when(securityService)
             .validateAdminAccess();
-
-    when(securityService.getCurrentUserId())
-            .thenReturn(UUID.randomUUID());
-
-    UserEntity user =
-            new UserEntity();
-
-    user.setUserId(assignedUserId);
-    user.setFullName("Agent");
-
-    AgentEntity agent =
-            new AgentEntity();
-
-    agent.setUser(user);
-
-    when(agentRepository
-            .findByUser_UserIdAndStatus(
-                    assignedUserId,
-                    "ACTIVE"))
-            .thenReturn(Optional.of(agent));
+    doAnswer(invocation -> {
+        request.setStatus("ASSIGNED");
+        return null;
+    }).when(serviceRequestService).assignAgentForAdmin(serviceRequestId, assignedUserId);
 
     AdminAssignServiceRequestRequest dto =
             new AdminAssignServiceRequestRequest();
@@ -1012,11 +991,25 @@ void assignServiceRequest_success() {
             serviceRequestId,
             dto);
 
-    verify(serviceAssignmentRepository)
-            .save(any());
+    verify(securityService, times(2)).validateAdminAccess();
+    verify(serviceRequestService).assignAgentForAdmin(serviceRequestId, assignedUserId);
+    verify(serviceAssignmentRepository, never()).save(any());
+    verify(serviceRequestRepository, never()).save(any());
+}
 
-    verify(serviceRequestRepository)
-            .save(request);
+@Test
+void assignServiceRequest_preservesAdminAuthorization() {
+    UUID requestId = UUID.randomUUID();
+    AdminAssignServiceRequestRequest dto = new AdminAssignServiceRequestRequest();
+    dto.setAssignedTo(UUID.randomUUID());
+    doThrow(new AccessDeniedException("Forbidden"))
+            .when(securityService).validateAdminAccess();
+
+    assertThatThrownBy(() -> service.assignServiceRequest(requestId, dto))
+            .isInstanceOf(AccessDeniedException.class);
+
+    verifyNoInteractions(serviceRequestService);
+    verifyNoInteractions(serviceRequestRepository);
 }
 
 @Test
@@ -1408,12 +1401,6 @@ void updateDocumentProcurementStatus_blankStatus() {
 
     UUID id = UUID.randomUUID();
 
-    ServiceRequestEntity request =
-            serviceRequest("UNDER_REVIEW");
-
-    when(serviceRequestRepository.findById(id))
-            .thenReturn(Optional.of(request));
-
     when(securityService.isAdmin())
             .thenReturn(true);
 
@@ -1432,12 +1419,6 @@ void updateDocumentProcurementStatus_cancelledWithReason() {
 
     UUID id = UUID.randomUUID();
 
-    ServiceRequestEntity request =
-            serviceRequest("UNDER_REVIEW");
-
-    when(serviceRequestRepository.findById(id))
-            .thenReturn(Optional.of(request));
-
     when(securityService.isAdmin())
             .thenReturn(true);
 
@@ -1446,11 +1427,17 @@ void updateDocumentProcurementStatus_cancelledWithReason() {
 
     dto.setStatus("CANCELLED");
     dto.setCancellationReasonCode("CUSTOMER_REQUEST");
+    ServiceRequestResponse cancellation = new ServiceRequestResponse();
+    cancellation.setStatus("CANCELLED");
+    when(serviceRequestService.cancelDocumentProcurementRequest(
+            id, null, "CUSTOMER_REQUEST")).thenReturn(cancellation);
 
-    service.updateDocumentProcurementStatus(id, dto);
+    var response = service.updateDocumentProcurementStatus(id, dto);
 
-    assertThat(request.getCancellationReasonCode())
-            .isEqualTo("CUSTOMER_REQUEST");
+    assertThat(response.getStatus()).isEqualTo("CANCELLED");
+    verify(serviceRequestService).cancelDocumentProcurementRequest(id, null, "CUSTOMER_REQUEST");
+    verify(serviceRequestRepository, never()).save(any());
+    verify(serviceRequestStatusHistoryRepository, never()).save(any());
 }
 
 @Test
@@ -1548,12 +1535,6 @@ void updateAdminServiceRequestStatus_blankStatus() {
 
     UUID id = UUID.randomUUID();
 
-    ServiceRequestEntity request =
-            serviceRequest("UNDER_REVIEW");
-
-    when(serviceRequestRepository.findById(id))
-            .thenReturn(Optional.of(request));
-
     doNothing()
             .when(securityService)
             .validateAdminAccess();
@@ -1577,12 +1558,6 @@ void updateAdminServiceRequestStatus_blankStatus() {
 void updateAdminServiceRequestStatus_cancelledWithoutReason() {
 
     UUID id = UUID.randomUUID();
-
-    ServiceRequestEntity request =
-            serviceRequest("UNDER_REVIEW");
-
-    when(serviceRequestRepository.findById(id))
-            .thenReturn(Optional.of(request));
 
     doNothing()
             .when(securityService)
@@ -1613,9 +1588,6 @@ void updateAdminServiceRequestStatus_cancelledSuccess() {
 
     request.setStatus("UNDER_REVIEW");
 
-    when(serviceRequestRepository.findById(id))
-            .thenReturn(Optional.of(request));
-
     when(serviceRequestRepository
             .findByIdForAdmin(id))
             .thenReturn(Optional.of(request));
@@ -1634,6 +1606,13 @@ void updateAdminServiceRequestStatus_cancelledSuccess() {
     dto.setStatus("CANCELLED");
     dto.setReason("Customer cancelled");
 
+    doAnswer(invocation -> {
+        request.setStatus("CANCELLED");
+        request.setCancellationReasonCode("Customer cancelled");
+        request.setCompletedAt(Instant.now());
+        return null;
+    }).when(serviceRequestService).cancelAdminServiceRequest(id, "Customer cancelled");
+
     var response =
             service.updateAdminServiceRequestStatus(
                     id,
@@ -1648,8 +1627,9 @@ void updateAdminServiceRequestStatus_cancelledSuccess() {
     assertThat(request.getCompletedAt())
             .isNotNull();
 
-    verify(serviceRequestStatusHistoryRepository)
-            .save(any());
+    verify(serviceRequestService).cancelAdminServiceRequest(id, "Customer cancelled");
+    verify(serviceRequestRepository, never()).save(request);
+    verify(serviceRequestStatusHistoryRepository, never()).save(any());
 }
 @Test
 void getAdminServiceRequest_createdByNull() {
@@ -1748,14 +1728,6 @@ void assignServiceRequest_assignedUserMissing() {
 
     UUID requestId = UUID.randomUUID();
 
-    ServiceRequestEntity request =
-            adminServiceRequest();
-
-    request.setStatus("PENDING_ASSIGNMENT");
-
-    when(serviceRequestRepository.findById(requestId))
-            .thenReturn(Optional.of(request));
-
     doNothing()
             .when(securityService)
             .validateAdminAccess();
@@ -1778,7 +1750,7 @@ void updateAdminServiceRequestStatus_sameStatus() {
     UUID id = UUID.randomUUID();
 
     ServiceRequestEntity request =
-            serviceRequest("ASSIGNED");
+            serviceRequest("PENDING_ASSIGNMENT");
 
     when(serviceRequestRepository.findById(id))
             .thenReturn(Optional.of(request));
@@ -1794,19 +1766,33 @@ void updateAdminServiceRequestStatus_sameStatus() {
 
     assertThatThrownBy(() ->
             service.updateAdminServiceRequestStatus(id, dto))
-            .isInstanceOf(IllegalStateException.class);
+            .isInstanceOf(com.propertypilot.web.exception.BusinessException.class)
+            .hasMessageContaining("assignment action");
+    verify(serviceRequestRepository, never()).save(any());
+}
+
+@Test
+void updateAdminServiceRequestStatus_acceptanceUsesCanonicalLifecycle() {
+    UUID id = UUID.randomUUID();
+    ServiceRequestEntity request = adminServiceRequest("ASSIGNED");
+    when(serviceRequestRepository.findById(id)).thenReturn(Optional.of(request));
+    when(serviceRequestRepository.findByIdForAdmin(id)).thenReturn(Optional.of(request));
+    doNothing().when(securityService).validateAdminAccess();
+    AdminServiceRequestStatusUpdateRequest dto = new AdminServiceRequestStatusUpdateRequest();
+    dto.setStatus("ACCEPTED");
+    dto.setReason("Reviewed");
+
+    service.updateAdminServiceRequestStatus(id, dto);
+
+    verify(serviceRequestService).acceptRequest(id, "Reviewed");
+    verify(serviceRequestRepository, never()).save(any());
+    verify(serviceRequestStatusHistoryRepository, never()).save(any());
 }
 
 @Test
 void updateAdminServiceRequestStatus_nullStatus() {
 
     UUID id = UUID.randomUUID();
-
-    ServiceRequestEntity request =
-            serviceRequest("ASSIGNED");
-
-    when(serviceRequestRepository.findById(id))
-            .thenReturn(Optional.of(request));
 
     doNothing()
             .when(securityService)
@@ -1825,12 +1811,6 @@ void assignServiceRequest_missingUser() {
 
     UUID id = UUID.randomUUID();
 
-    ServiceRequestEntity request =
-            serviceRequest("PENDING_ASSIGNMENT");
-
-    when(serviceRequestRepository.findById(id))
-            .thenReturn(Optional.of(request));
-
     doNothing()
             .when(securityService)
             .validateAdminAccess();
@@ -1848,12 +1828,6 @@ void assignServiceRequest_agentNotFound() {
 
     UUID id = UUID.randomUUID();
 
-    ServiceRequestEntity request =
-            serviceRequest("PENDING_ASSIGNMENT");
-
-    when(serviceRequestRepository.findById(id))
-            .thenReturn(Optional.of(request));
-
     doNothing()
             .when(securityService)
             .validateAdminAccess();
@@ -1865,13 +1839,15 @@ void assignServiceRequest_agentNotFound() {
 
     dto.setAssignedTo(userId);
 
-    when(agentRepository
-            .findByUser_UserIdAndStatus(userId, "ACTIVE"))
-            .thenReturn(Optional.empty());
+    doThrow(new ResourceNotFoundException("Active agent not found for the assigned user"))
+            .when(serviceRequestService).assignAgentForAdmin(id, userId);
 
     assertThatThrownBy(() ->
             service.assignServiceRequest(id, dto))
-            .isInstanceOf(RuntimeException.class);
+            .isInstanceOf(ResourceNotFoundException.class);
+    verify(serviceRequestService).assignAgentForAdmin(id, userId);
+    verify(serviceRequestRepository, never()).save(any());
+    verify(serviceAssignmentRepository, never()).save(any());
 }
 
 @Test
@@ -2439,13 +2415,6 @@ void assignServiceRequest_invalidTransition() {
     UUID id =
             UUID.randomUUID();
 
-    ServiceRequestEntity request =
-            serviceRequest("NEW");
-
-    when(serviceRequestRepository
-            .findById(id))
-            .thenReturn(Optional.of(request));
-
     doNothing()
             .when(securityService)
             .validateAdminAccess();
@@ -2453,15 +2422,20 @@ void assignServiceRequest_invalidTransition() {
     AdminAssignServiceRequestRequest dto =
             new AdminAssignServiceRequestRequest();
 
-    dto.setAssignedTo(
-            UUID.randomUUID());
+    UUID assignedUserId = UUID.randomUUID();
+    dto.setAssignedTo(assignedUserId);
+    doThrow(new com.propertypilot.web.exception.BusinessException(
+            "An agent cannot be assigned to a request in status NEW"))
+            .when(serviceRequestService).assignAgentForAdmin(id, assignedUserId);
 
     assertThatThrownBy(() ->
             service.assignServiceRequest(
                     id,
                     dto))
-            .isInstanceOf(
-                    IllegalStateException.class);
+            .isInstanceOf(com.propertypilot.web.exception.BusinessException.class);
+    verify(serviceRequestService).assignAgentForAdmin(id, assignedUserId);
+    verify(serviceRequestRepository, never()).save(any());
+    verify(serviceAssignmentRepository, never()).save(any());
 }
 
 
@@ -2471,18 +2445,20 @@ void assignServiceRequest_notFound() {
     UUID id =
             UUID.randomUUID();
 
-    when(serviceRequestRepository
-            .findById(id))
-            .thenReturn(Optional.empty());
-
     doNothing()
             .when(securityService)
             .validateAdminAccess();
 
+    AdminAssignServiceRequestRequest dto = new AdminAssignServiceRequestRequest();
+    UUID assignedUserId = UUID.randomUUID();
+    dto.setAssignedTo(assignedUserId);
+    doThrow(new ResourceNotFoundException("Service request not found"))
+            .when(serviceRequestService).assignAgentForAdmin(id, assignedUserId);
+
     assertThatThrownBy(() ->
             service.assignServiceRequest(
                     id,
-                    new AdminAssignServiceRequestRequest()))
+                    dto))
             .isInstanceOf(
                     ResourceNotFoundException.class);
 }
@@ -2509,10 +2485,10 @@ void updateAdminServiceRequestStatus_notFound() {
             .when(securityService)
             .validateAdminAccess();
 
+    AdminServiceRequestStatusUpdateRequest dto = new AdminServiceRequestStatusUpdateRequest();
+    dto.setStatus("REPORT_SUBMITTED");
     assertThatThrownBy(() ->
-            service.updateAdminServiceRequestStatus(
-                    id,
-                    new AdminServiceRequestStatusUpdateRequest()))
+            service.updateAdminServiceRequestStatus(id, dto))
             .isInstanceOf(
                     ResourceNotFoundException.class);
 }
@@ -2521,17 +2497,20 @@ void assignServiceRequest_requestNotFound() {
 
     UUID id = UUID.randomUUID();
 
-    when(serviceRequestRepository.findById(id))
-            .thenReturn(Optional.empty());
-
     doNothing()
             .when(securityService)
             .validateAdminAccess();
 
+    AdminAssignServiceRequestRequest dto = new AdminAssignServiceRequestRequest();
+    UUID assignedUserId = UUID.randomUUID();
+    dto.setAssignedTo(assignedUserId);
+    doThrow(new ResourceNotFoundException("Service request not found"))
+            .when(serviceRequestService).assignAgentForAdmin(id, assignedUserId);
+
     assertThatThrownBy(() ->
             service.assignServiceRequest(
                     id,
-                    new AdminAssignServiceRequestRequest()))
+                    dto))
             .isInstanceOf(
                     ResourceNotFoundException.class);
 }

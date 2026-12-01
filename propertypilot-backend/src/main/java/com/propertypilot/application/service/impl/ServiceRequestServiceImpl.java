@@ -15,17 +15,25 @@ import com.propertypilot.infrastructure.persistence.entity.CustomerEntity;
 import com.propertypilot.infrastructure.persistence.entity.Property;
 import com.propertypilot.infrastructure.persistence.entity.ServiceEntity;
 import com.propertypilot.infrastructure.persistence.entity.ServiceRequestEntity;
+import com.propertypilot.infrastructure.persistence.entity.ServiceAssignmentEntity;
 import com.propertypilot.infrastructure.persistence.entity.PricingEstimateEntity;
 import com.propertypilot.infrastructure.persistence.entity.LeadEntity;
 import com.propertypilot.infrastructure.persistence.entity.LeadActivityEntity;
+import com.propertypilot.infrastructure.persistence.entity.VisitEntity;
 import com.propertypilot.infrastructure.persistence.repository.AgentAssignmentRepository;
 import com.propertypilot.infrastructure.persistence.repository.AgentRepository;
 import com.propertypilot.infrastructure.persistence.repository.ServiceRequestRepository;
+import com.propertypilot.infrastructure.persistence.repository.ServiceAssignmentRepository;
 import com.propertypilot.infrastructure.persistence.repository.PricingEstimateRepository;
 import com.propertypilot.infrastructure.persistence.repository.UserRepository;
 import com.propertypilot.infrastructure.persistence.repository.LeadRepository;
 import com.propertypilot.infrastructure.persistence.repository.LeadActivityRepository;
 import com.propertypilot.infrastructure.persistence.repository.ServiceSlaPolicyRepository;
+import com.propertypilot.infrastructure.persistence.repository.VisitRepository;
+import com.propertypilot.infrastructure.persistence.repository.PaymentRepository;
+import com.propertypilot.infrastructure.persistence.repository.InvoiceRepository;
+import com.propertypilot.domain.enums.BillingEntityType;
+import com.propertypilot.domain.enums.PaymentStatus;
 import com.propertypilot.web.exception.ResourceNotFoundException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -48,6 +56,23 @@ import java.util.UUID;
 @Transactional
 public class ServiceRequestServiceImpl
         implements ServiceRequestService {
+
+    private enum AssignmentPolicy {
+        STAFF(List.of(ServiceRequestStatus.NEW.name(), ServiceRequestStatus.PENDING_ASSIGNMENT.name(),
+                ServiceRequestStatus.ASSIGNED.name(), ServiceRequestStatus.ACCEPTED.name()), false, false),
+        ADMIN_DOCUMENT(List.of(ServiceRequestStatus.PENDING_ASSIGNMENT.name()), true, true),
+        LEGACY(List.of(ServiceRequestStatus.NEW.name(), ServiceRequestStatus.PENDING_ASSIGNMENT.name()), false, false);
+
+        private final List<String> allowedStatuses;
+        private final boolean adminOnly;
+        private final boolean assignedIdentifierIsUserId;
+
+        AssignmentPolicy(List<String> allowedStatuses, boolean adminOnly, boolean assignedIdentifierIsUserId) {
+            this.allowedStatuses = allowedStatuses;
+            this.adminOnly = adminOnly;
+            this.assignedIdentifierIsUserId = assignedIdentifierIsUserId;
+        }
+    }
 
     private final SecurityService securityService;
 
@@ -75,6 +100,10 @@ private final AgentAssignmentRepository
     private final LeadRepository leadRepository;
     private final LeadActivityRepository leadActivityRepository;
     private final ServiceSlaPolicyRepository slaPolicyRepository;
+    private final VisitRepository visitRepository;
+    private final ServiceAssignmentRepository serviceAssignmentRepository;
+    private final PaymentRepository paymentRepository;
+    private final InvoiceRepository invoiceRepository;
 
     public ServiceRequestServiceImpl(
         ServiceRequestRepository serviceRequestRepository,
@@ -89,7 +118,11 @@ AgentAssignmentRepository agentAssignmentRepository,
         UserRepository userRepository,
         LeadRepository leadRepository,
         LeadActivityRepository leadActivityRepository,
-        ServiceSlaPolicyRepository slaPolicyRepository) {
+        ServiceSlaPolicyRepository slaPolicyRepository,
+        VisitRepository visitRepository,
+        ServiceAssignmentRepository serviceAssignmentRepository,
+        PaymentRepository paymentRepository,
+        InvoiceRepository invoiceRepository) {
 
         this.serviceRequestRepository =
                 serviceRequestRepository;
@@ -114,6 +147,10 @@ this.agentAssignmentRepository = agentAssignmentRepository;
         this.leadRepository = leadRepository;
         this.leadActivityRepository = leadActivityRepository;
         this.slaPolicyRepository = slaPolicyRepository;
+        this.visitRepository = visitRepository;
+        this.serviceAssignmentRepository = serviceAssignmentRepository;
+        this.paymentRepository = paymentRepository;
+        this.invoiceRepository = invoiceRepository;
              
     }
 
@@ -181,7 +218,12 @@ this.agentAssignmentRepository = agentAssignmentRepository;
         entity.setAmount(quote.getTotalAmount());
         entity.setDescription(request.getDescription());
         entity.setScheduledAt(request.getPreferredDate());
-        entity.setStatus(ServiceRequestStatus.NEW.name());
+        if (quote.getRequiredAdvanceAmount() == null || quote.getAdvancePaymentPercentage() == null) {
+            throw new BusinessException("Accepted quote has no captured advance terms; request a new quote");
+        }
+        entity.setStatus(quote.getRequiredAdvanceAmount().signum() > 0
+                ? ServiceRequestStatus.PENDING_PAYMENT.name()
+                : ServiceRequestStatus.PENDING_ASSIGNMENT.name());
         entity.setRequestedAt(Instant.now());
         captureSlaSnapshot(entity);
 
@@ -191,7 +233,8 @@ this.agentAssignmentRepository = agentAssignmentRepository;
         } catch (DataIntegrityViolationException ex) {
             throw new BusinessException("A service request already exists for this quote");
         }
-        createStatusHistory(saved, null, ServiceRequestStatus.NEW.name(), "Created from accepted quote");
+        createStatusHistory(saved, null, saved.getStatus(), "Created from accepted quote");
+        billingService.createInvoiceForAcceptedServiceRequest(saved);
         if (lead != null) {
             LeadActivityEntity activity = new LeadActivityEntity();
             activity.setLead(lead);
@@ -418,6 +461,12 @@ this.agentAssignmentRepository = agentAssignmentRepository;
 
             ||
 
+            (ServiceRequestStatus.UNDER_REVIEW.name()
+                    .equals(currentStatus)
+                    && ServiceRequestStatus.COMPLETED.name().equals(targetStatus))
+
+            ||
+
             (ServiceRequestStatus.IN_PROGRESS.name()
                     .equals(currentStatus)
                     &&
@@ -444,41 +493,8 @@ public ServiceRequestResponse assignRequest(
         UUID assignedTo,
         UUID assignedBy,
         String reason) {
-
-    ServiceRequestEntity entity =
-            serviceRequestRepository
-                    .findByIdForUpdate(serviceRequestId)
-                    .orElseThrow(() ->
-                            new ResourceNotFoundException(
-                                    "Service request not found"));
-    securityService.validateOperationsAccess();
-
-    validateTransition(
-            entity.getStatus(),
-            ServiceRequestStatus.ASSIGNED.name());
-
-    entity.setAssignedTo(
-            assignedTo);
-
-    entity.setAssignedBy(securityService.getCurrentUserId());
-
-    entity.setAssignedAt(
-            Instant.now());
-
-    String previousStatus =
-            entity.getStatus();
-
-    entity.setStatus(
-            ServiceRequestStatus.ASSIGNED.name());
-
-    createStatusHistory(
-            entity,
-            previousStatus,
-            ServiceRequestStatus.ASSIGNED.name(),
-            reason);
-
-    return buildResponse(
-            serviceRequestRepository.save(entity));
+    // assignedBy is retained for API compatibility. The authenticated actor remains authoritative.
+    return createAgentAssignment(serviceRequestId, assignedTo, reason, AssignmentPolicy.LEGACY);
 }
 
 @Override
@@ -486,23 +502,46 @@ public ServiceRequestResponse completeRequest(
         UUID serviceRequestId,
         String reason) {
 
+    return completeRequest(serviceRequestId, reason,
+            ServiceRequestStatus.IN_PROGRESS.name(), false);
+}
+
+@Override
+public ServiceRequestResponse completeRequestAfterAdminReview(
+        UUID serviceRequestId,
+        String reason) {
+
+    securityService.validateAdminAccess();
+    return completeRequest(serviceRequestId, reason,
+            ServiceRequestStatus.UNDER_REVIEW.name(), true);
+}
+
+private ServiceRequestResponse completeRequest(
+        UUID serviceRequestId,
+        String reason,
+        String requiredStatus,
+        boolean adminReview) {
+
     ServiceRequestEntity request =
             serviceRequestRepository
                     .findByIdForUpdate(serviceRequestId)
                     .orElseThrow(() ->
                             new ResourceNotFoundException(
                                     "Service request not found"));
-    if (!ServiceRequestStatus.IN_PROGRESS.name()
+    if (!requiredStatus
             .equals(request.getStatus())) {
 
         throw new BusinessException(
-                "Only IN_PROGRESS requests can be completed");
+                "Only " + requiredStatus + " requests can be completed"
+                        + (adminReview ? " after admin review" : ""));
     }
 
     AgentAssignmentEntity activeAssignment = agentAssignmentRepository
             .findByServiceRequest_ServiceRequestIdAndAssignmentStatus(serviceRequestId, "IN_PROGRESS")
             .orElseThrow(() -> new ResourceNotFoundException("In-progress assignment not found"));
-    securityService.validateAssignmentAccess(activeAssignment);
+    if (!adminReview) {
+        securityService.validateAssignmentAccess(activeAssignment);
+    }
 
     completionValidationService
         .validateCompletionRequirements(
@@ -545,10 +584,125 @@ public ServiceRequestResponse cancelRequest(
     if (securityService.hasRole("CUSTOMER")) {
         securityService.validateCustomerAccess(request.getCustomer());
     }
-    return changeStatus(
-            request,
-            ServiceRequestStatus.CANCELLED.name(),
-            reason);
+    return cancelRequestUnderPolicy(request, reason, null, false, List.of(
+            ServiceRequestStatus.NEW.name(), ServiceRequestStatus.ASSIGNED.name(),
+            ServiceRequestStatus.ACCEPTED.name(), ServiceRequestStatus.IN_PROGRESS.name()));
+}
+
+@Override
+public ServiceRequestResponse cancelAdminServiceRequest(UUID serviceRequestId, String reason) {
+    ServiceRequestEntity request = serviceRequestRepository.findByIdForUpdate(serviceRequestId)
+            .orElseThrow(() -> new ResourceNotFoundException("Service request not found"));
+    securityService.validateAdminAccess();
+    return cancelRequestUnderPolicy(request, reason, reason, true, List.of(
+            ServiceRequestStatus.NEW.name(), ServiceRequestStatus.PENDING_PAYMENT.name(),
+            ServiceRequestStatus.PAYMENT_COMPLETED.name(), ServiceRequestStatus.PENDING_ASSIGNMENT.name(),
+            ServiceRequestStatus.ASSIGNED.name(), ServiceRequestStatus.ACCEPTED.name(),
+            ServiceRequestStatus.IN_PROGRESS.name(), ServiceRequestStatus.UNDER_REVIEW.name()));
+}
+
+@Override
+public ServiceRequestResponse cancelDocumentProcurementRequest(
+        UUID serviceRequestId, String reason, String cancellationReasonCode) {
+    ServiceRequestEntity request = serviceRequestRepository.findByIdForUpdate(serviceRequestId)
+            .orElseThrow(() -> new ResourceNotFoundException("Service request not found"));
+    securityService.validateAdminAccess();
+    if (!"DOCUMENT_PROCUREMENT".equals(request.getRequestType())) {
+        throw new IllegalArgumentException("Not a document procurement request");
+    }
+    return cancelRequestUnderPolicy(request, reason, cancellationReasonCode, false, List.of(
+            ServiceRequestStatus.NEW.name(), ServiceRequestStatus.PENDING_PAYMENT.name(),
+            ServiceRequestStatus.PAYMENT_COMPLETED.name(), ServiceRequestStatus.PENDING_ASSIGNMENT.name(),
+            ServiceRequestStatus.ASSIGNED.name(), ServiceRequestStatus.ACCEPTED.name(),
+            ServiceRequestStatus.IN_PROGRESS.name(), ServiceRequestStatus.UNDER_REVIEW.name()));
+}
+
+private ServiceRequestResponse cancelRequestUnderPolicy(
+        ServiceRequestEntity request, String reason, String cancellationReasonCode,
+        boolean preserveAdminCompletedAtBehavior, List<String> cancellableStatuses) {
+    if ((reason == null || reason.isBlank()) && cancellationReasonCode != null
+            && !cancellationReasonCode.isBlank()) {
+        reason = cancellationReasonCode;
+    }
+    if (reason == null || reason.isBlank()) {
+        throw new IllegalArgumentException("Cancellation reason is mandatory");
+    }
+    if (cancellationReasonCode != null && cancellationReasonCode.isBlank()) {
+        throw new IllegalArgumentException("Cancellation reason is mandatory");
+    }
+
+    boolean alreadyCancelled = ServiceRequestStatus.CANCELLED.name().equals(request.getStatus());
+    if (!alreadyCancelled && !cancellableStatuses.contains(request.getStatus())) {
+        throw new BusinessException("Invalid transition from " + request.getStatus() + " to CANCELLED");
+    }
+
+    List<VisitEntity> visits = visitRepository.findByServiceRequest_ServiceRequestId(
+            request.getServiceRequestId());
+    if (visits.stream().anyMatch(visit -> "IN_PROGRESS".equals(visit.getStatus()))) {
+        throw new BusinessException("A service request cannot be cancelled while a visit is in progress");
+    }
+
+    UUID previouslyAssignedTo = request.getAssignedTo();
+    cancelOutstandingVisits(visits, reason);
+    cancelActiveAssignment(request);
+    cancelActiveLegacyAssignments(request);
+
+    if (alreadyCancelled) {
+        if (previouslyAssignedTo != null) {
+            serviceRequestRepository.save(request);
+        }
+        return buildResponse(request);
+    }
+
+    String previousStatus = request.getStatus();
+    request.setStatus(ServiceRequestStatus.CANCELLED.name());
+    if (cancellationReasonCode != null) {
+        request.setCancellationReasonCode(cancellationReasonCode);
+    }
+    if (preserveAdminCompletedAtBehavior) {
+        request.setCompletedAt(Instant.now());
+    }
+    serviceRequestRepository.save(request);
+    createStatusHistory(request, previousStatus, ServiceRequestStatus.CANCELLED.name(), reason);
+    return buildResponse(request);
+}
+
+private void cancelOutstandingVisits(List<VisitEntity> visits, String reason) {
+    UUID actorId = securityService.getCurrentUserId();
+    for (VisitEntity visit : visits) {
+        if ("SCHEDULED".equals(visit.getStatus())) {
+            visit.setStatus("CANCELLED");
+            visit.setCancellationReason(reason);
+            visit.setUpdatedBy(actorId);
+            // A scheduled visit has no started_at; V006's visit end constraint forbids ended_at.
+            visitRepository.save(visit);
+        }
+    }
+}
+
+private void cancelActiveAssignment(ServiceRequestEntity request) {
+    agentAssignmentRepository.findByServiceRequest_ServiceRequestIdAndAssignmentStatusIn(
+            request.getServiceRequestId(), List.of("ASSIGNED", "ACCEPTED", "IN_PROGRESS"))
+            .ifPresent(assignment -> {
+                assignment.setAssignmentStatus("CANCELLED");
+                assignment.setEndedAt(OffsetDateTime.now());
+                assignment.setUpdatedBy(securityService.getCurrentUserId());
+                agentAssignmentRepository.save(assignment);
+            });
+    request.setAssignedTo(null);
+}
+
+private void cancelActiveLegacyAssignments(ServiceRequestEntity request) {
+    UUID actorId = securityService.getCurrentUserId();
+    List<ServiceAssignmentEntity> activeAssignments =
+            serviceAssignmentRepository.findAllByServiceRequest_ServiceRequestIdAndStatus(
+                    request.getServiceRequestId(), "ACTIVE");
+    for (ServiceAssignmentEntity assignment : activeAssignments) {
+        assignment.setStatus("CANCELLED");
+        assignment.setUnassignedAt(OffsetDateTime.now());
+        assignment.setUpdatedBy(actorId);
+        serviceAssignmentRepository.save(assignment);
+    }
 }
 @Override
 public ServiceRequestResponse assignAgent(
@@ -560,17 +714,34 @@ public ServiceRequestResponse assignAgent(
 
 @Override
 public ServiceRequestResponse assignAgentWithNotes(UUID serviceRequestId, UUID agentId, String notes) {
+    return createAgentAssignment(serviceRequestId, agentId, notes, AssignmentPolicy.STAFF);
+}
+
+@Override
+public ServiceRequestResponse assignAgentForAdmin(UUID serviceRequestId, UUID assignedUserId) {
+    return createAgentAssignment(serviceRequestId, assignedUserId, "Assigned by admin", AssignmentPolicy.ADMIN_DOCUMENT);
+}
+
+private ServiceRequestResponse createAgentAssignment(UUID serviceRequestId, UUID assignedIdentifier, String notes,
+        AssignmentPolicy policy) {
     ServiceRequestEntity request = serviceRequestRepository.findByIdForUpdate(serviceRequestId)
             .orElseThrow(() -> new ResourceNotFoundException("Service request not found"));
-    securityService.validateOperationsAccess();
-
-    if (!List.of(ServiceRequestStatus.NEW.name(), ServiceRequestStatus.PENDING_ASSIGNMENT.name(),
-            ServiceRequestStatus.ASSIGNED.name(), ServiceRequestStatus.ACCEPTED.name()).contains(request.getStatus())) {
-        throw new BusinessException("An agent cannot be assigned to a request in status " + request.getStatus());
+    if (policy.adminOnly) {
+        securityService.validateAdminAccess();
+    } else {
+        securityService.validateOperationsAccess();
     }
 
-    AgentEntity agent = agentRepository.findByAgentIdAndStatus(agentId, "ACTIVE")
-            .orElseThrow(() -> new ResourceNotFoundException("Active agent not found"));
+    if (!policy.allowedStatuses.contains(request.getStatus())) {
+        throw new BusinessException("An agent cannot be assigned to a request in status " + request.getStatus());
+    }
+    assertAdvanceSettledForAssignment(request);
+
+    AgentEntity agent = (policy.assignedIdentifierIsUserId
+            ? agentRepository.findByUser_UserIdAndStatus(assignedIdentifier, "ACTIVE")
+            : agentRepository.findByAgentIdAndStatus(assignedIdentifier, "ACTIVE"))
+            .orElseThrow(() -> new ResourceNotFoundException(policy.assignedIdentifierIsUserId
+                    ? "Active agent not found for the assigned user" : "Active agent not found"));
 
     Optional<AgentAssignmentEntity> active = agentAssignmentRepository
             .findByServiceRequest_ServiceRequestIdAndAssignmentStatusIn(serviceRequestId,
@@ -580,7 +751,7 @@ public ServiceRequestResponse assignAgentWithNotes(UUID serviceRequestId, UUID a
         if (assignedAgent == null) {
             throw new IllegalStateException("Active assignment does not reference an agent");
         }
-        if (assignedAgent.getAgentId().equals(agentId)) {
+        if (assignedAgent.getAgentId().equals(agent.getAgentId())) {
             throw new BusinessException("This agent is already assigned to the request");
         }
     }
@@ -615,6 +786,63 @@ public ServiceRequestResponse assignAgentWithNotes(UUID serviceRequestId, UUID a
         createStatusHistory(saved, oldStatus, ServiceRequestStatus.ASSIGNED.name(), notes);
     }
     return buildResponse(saved);
+}
+
+@Override
+public void validateAdvancePaymentRequest(UUID serviceRequestId, java.math.BigDecimal requestedAmount,
+        java.math.BigDecimal alreadyAllocated) {
+    ServiceRequestEntity request = serviceRequestRepository.findByIdForUpdate(serviceRequestId)
+            .orElseThrow(() -> new ResourceNotFoundException("Service request not found"));
+    if (!ServiceRequestStatus.PENDING_PAYMENT.name().equals(request.getStatus())) {
+        throw new BusinessException("This service request is not awaiting an advance payment");
+    }
+    PricingEstimateEntity quote = request.getPricingEstimate();
+    if (quote == null || quote.getRequiredAdvanceAmount() == null || quote.getAdvancePaymentPercentage() == null) {
+        throw new BusinessException("The service request has no valid advance-payment snapshot");
+    }
+    java.math.BigDecimal remaining = quote.getRequiredAdvanceAmount().subtract(alreadyAllocated);
+    if (remaining.signum() <= 0 || requestedAmount.compareTo(remaining) > 0) {
+        throw new BusinessException("Payment exceeds the remaining required service advance");
+    }
+}
+
+@Override
+public void advancePaymentSettled(UUID serviceRequestId) {
+    ServiceRequestEntity request = serviceRequestRepository.findByIdForUpdate(serviceRequestId)
+            .orElseThrow(() -> new ResourceNotFoundException("Service request not found"));
+    if (ServiceRequestStatus.PENDING_ASSIGNMENT.name().equals(request.getStatus())) return;
+    if (!ServiceRequestStatus.PENDING_PAYMENT.name().equals(request.getStatus())) return;
+    if (!hasSettledRequiredAdvance(request)) return;
+    String previous = request.getStatus();
+    request.setStatus(ServiceRequestStatus.PENDING_ASSIGNMENT.name());
+    ServiceRequestEntity saved = serviceRequestRepository.save(request);
+    createStatusHistory(saved, previous, ServiceRequestStatus.PENDING_ASSIGNMENT.name(), "Required service advance settled");
+}
+
+private void assertAdvanceSettledForAssignment(ServiceRequestEntity request) {
+    PricingEstimateEntity quote = request.getPricingEstimate();
+    if (quote == null || !Boolean.TRUE.equals(request.getService() == null ? null : request.getService().getBillable())) return;
+    if (quote.getAdvancePaymentPercentage() == null || quote.getRequiredAdvanceAmount() == null) {
+        // Legacy requests created before advance terms were introduced remain operable. New quote acceptance fails closed.
+        if (request.getStatus().equals(ServiceRequestStatus.NEW.name())) return;
+        throw new BusinessException("Service advance terms are missing; the request cannot be assigned");
+    }
+    if (quote.getRequiredAdvanceAmount().signum() > 0 && !hasSettledRequiredAdvance(request)) {
+        throw new BusinessException("The required service advance must settle before assignment");
+    }
+}
+
+private boolean hasSettledRequiredAdvance(ServiceRequestEntity request) {
+    PricingEstimateEntity quote = request.getPricingEstimate();
+    if (quote == null || quote.getRequiredAdvanceAmount() == null) return false;
+    if (quote.getRequiredAdvanceAmount().signum() <= 0) return true;
+    List<com.propertypilot.infrastructure.persistence.entity.InvoiceEntity> invoices = invoiceRepository
+            .findByEntityTypeAndEntityId(BillingEntityType.SERVICE_REQUEST, request.getServiceRequestId());
+    if (invoices.size() != 1) return false;
+    var invoice = invoices.get(0);
+    java.math.BigDecimal settled = paymentRepository.sumVerifiedSettledAmountByInvoiceAndCurrency(
+            invoice.getInvoiceId(), PaymentStatus.SUCCESS, invoice.getCurrencyCode());
+    return settled.compareTo(quote.getRequiredAdvanceAmount()) >= 0;
 }
 
 @Override
@@ -948,12 +1176,23 @@ private void populateSlaResponse(ServiceRequestEntity request, ServiceRequestRes
 
     history.setChangedAt(
             java.time.Instant.now());
-    history.setCreatedBy(securityService.getCurrentUserId());
-    history.setUpdatedBy(securityService.getCurrentUserId());
+    UUID actorId = currentActorIdOrNull();
+    history.setCreatedBy(actorId);
+    history.setUpdatedBy(actorId);
 
     statusHistoryRepository.save(
             history);
 }
+
+    private UUID currentActorIdOrNull() {
+        org.springframework.security.core.Authentication authentication =
+                org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+        if (authentication == null || !authentication.isAuthenticated()
+                || "anonymousUser".equals(authentication.getName())) {
+            return null;
+        }
+        return securityService.getCurrentUserId();
+    }
 
     private void createSystemStatusHistory(ServiceRequestEntity serviceRequest, String newStatus, String reason) {
         ServiceRequestStatusHistoryEntity history = new ServiceRequestStatusHistoryEntity();

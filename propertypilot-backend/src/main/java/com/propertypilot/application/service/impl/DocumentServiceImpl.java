@@ -18,8 +18,10 @@ import com.propertypilot.application.dto.DocumentResponse;
 import com.propertypilot.application.dto.DocumentVersionCreateRequest;
 import com.propertypilot.application.dto.DocumentVersionResponse;
 import com.propertypilot.application.dto.ServiceRequestDetailsResponse;
+import com.propertypilot.application.dto.ServiceRequestResponse;
 
 import com.propertypilot.application.service.DocumentService;
+import com.propertypilot.application.service.ServiceRequestService;
 import com.propertypilot.infrastructure.persistence.entity.Document;
 import com.propertypilot.infrastructure.persistence.entity.DocumentServiceCatalog;
 import com.propertypilot.infrastructure.persistence.entity.DocumentVersion;
@@ -84,6 +86,7 @@ private final AgentRepository agentRepository;
 private final AgentAssignmentRepository agentAssignmentRepository;
 
 private final UserRepository userRepository;
+    private final ServiceRequestService serviceRequestService;
 
     public DocumentServiceImpl(
             DocumentRepository documentRepository,
@@ -97,7 +100,8 @@ private final UserRepository userRepository;
             ServiceAssignmentRepository serviceAssignmentRepository,
             AgentRepository agentRepository,
             AgentAssignmentRepository agentAssignmentRepository,
-            UserRepository userRepository) {
+            UserRepository userRepository,
+            ServiceRequestService serviceRequestService) {
         this.documentRepository = documentRepository;
         this.documentTypeRepository = documentTypeRepository;
         this.documentVersionRepository = documentVersionRepository;
@@ -110,6 +114,7 @@ private final UserRepository userRepository;
         this.agentRepository = agentRepository;
         this.agentAssignmentRepository = agentAssignmentRepository;
         this.userRepository = userRepository;
+        this.serviceRequestService = serviceRequestService;
     }
         
     @Override
@@ -847,23 +852,46 @@ getDocumentProcurementRequests(
 public DocumentProcurementResponse updateDocumentProcurementStatus(
         UUID serviceRequestId,
         DocumentProcurementStatusUpdateRequest request) {
-
-    ServiceRequestEntity serviceRequest =
-            serviceRequestRepository.findById(serviceRequestId)
-                    .orElseThrow(() ->
-                            new ResourceNotFoundException(
-                                    "Service request not found"));
-
     if (!securityService.isAdmin()) {
         throw new org.springframework.security.access.AccessDeniedException("Only administrators can update procurement status");
-    }
-    if (!"DOCUMENT_PROCUREMENT".equals(serviceRequest.getRequestType())) {
-        throw new IllegalArgumentException("Not a document procurement request");
     }
     if (request.getStatus() == null || request.getStatus().isBlank()) {
         throw new IllegalArgumentException("Status is required");
     }
     request.setStatus(request.getStatus().trim().toUpperCase(Locale.ROOT));
+    if ("CANCELLED".equals(request.getStatus())) {
+        if (request.getCancellationReasonCode() == null
+                || request.getCancellationReasonCode().isBlank()) {
+            throw new IllegalArgumentException("Cancellation reason is mandatory");
+        }
+        ServiceRequestResponse cancelled = serviceRequestService.cancelDocumentProcurementRequest(
+                serviceRequestId, request.getReason(), request.getCancellationReasonCode());
+        DocumentProcurementResponse response = new DocumentProcurementResponse();
+        response.setServiceRequestId(serviceRequestId);
+        response.setDocumentCode(extractDocumentCode(cancelled.getDescription()));
+        response.setStatus(cancelled.getStatus());
+        response.setMessage("Status updated successfully");
+        return response;
+    }
+
+    ServiceRequestEntity serviceRequest = serviceRequestRepository.findById(serviceRequestId)
+            .orElseThrow(() -> new ResourceNotFoundException("Service request not found"));
+    if (!"DOCUMENT_PROCUREMENT".equals(serviceRequest.getRequestType())) {
+        throw new IllegalArgumentException("Not a document procurement request");
+    }
+    if ("COMPLETED".equals(request.getStatus())
+            && "UNDER_REVIEW".equalsIgnoreCase(serviceRequest.getStatus())) {
+        serviceRequestService.completeRequestAfterAdminReview(
+                serviceRequestId,
+                request.getReason());
+        DocumentProcurementResponse response = new DocumentProcurementResponse();
+        response.setServiceRequestId(serviceRequestId);
+        response.setDocumentCode(extractDocumentCode(serviceRequest.getDescription()));
+        response.setStatus("COMPLETED");
+        response.setMessage("Status updated successfully");
+        return response;
+    }
+
     validateTransition(serviceRequest.getStatus(), request.getStatus());
 
 String previousStatus =
@@ -1438,17 +1466,6 @@ updateAdminServiceRequestStatus(
         AdminServiceRequestStatusUpdateRequest request) {
 
     securityService.validateAdminAccess();
-
-    ServiceRequestEntity serviceRequest =
-            serviceRequestRepository
-                    .findById(serviceRequestId)
-                    .orElseThrow(() ->
-                            new ResourceNotFoundException(
-                                    "Service request not found"));
-
-    String oldStatus =
-            serviceRequest.getStatus();
-
     String newStatus =
             request.getStatus();
 
@@ -1465,6 +1482,38 @@ updateAdminServiceRequestStatus(
 
         throw new IllegalArgumentException(
                 "Cancellation reason is mandatory");
+    }
+
+    String targetStatus = newStatus.trim().toUpperCase(Locale.ROOT);
+    if ("CANCELLED".equals(targetStatus)) {
+        serviceRequestService.cancelAdminServiceRequest(serviceRequestId, request.getReason());
+        return getAdminServiceRequest(serviceRequestId);
+    }
+
+    ServiceRequestEntity serviceRequest = serviceRequestRepository
+            .findById(serviceRequestId)
+            .orElseThrow(() -> new ResourceNotFoundException("Service request not found"));
+    String oldStatus = serviceRequest.getStatus();
+
+    if ("COMPLETED".equalsIgnoreCase(newStatus)
+            && "UNDER_REVIEW".equalsIgnoreCase(oldStatus)) {
+        serviceRequestService.completeRequestAfterAdminReview(
+                serviceRequestId,
+                request.getReason());
+        return getAdminServiceRequest(serviceRequestId);
+    }
+
+    if ("ASSIGNED".equals(targetStatus)) {
+        throw new com.propertypilot.web.exception.BusinessException(
+                "Use the Admin assignment action to assign an agent");
+    }
+    if ("ACCEPTED".equals(targetStatus)) {
+        serviceRequestService.acceptRequest(serviceRequestId, request.getReason());
+        return getAdminServiceRequest(serviceRequestId);
+    }
+    if ("IN_PROGRESS".equals(targetStatus)) {
+        serviceRequestService.startRequest(serviceRequestId, request.getReason());
+        return getAdminServiceRequest(serviceRequestId);
     }
 
     validateTransition(
@@ -1537,72 +1586,12 @@ assignServiceRequest(
 
     securityService.validateAdminAccess();
 
-    ServiceRequestEntity serviceRequest =
-            serviceRequestRepository
-                    .findById(serviceRequestId)
-                    .orElseThrow(() ->
-                            new ResourceNotFoundException(
-                                    "Service request not found"));
-
-    String currentStatus =
-            serviceRequest.getStatus();
-
     if (request.getAssignedTo() == null) {
         throw new IllegalArgumentException(
                 "Assigned user is required");
     }
 
-    validateTransition(
-            currentStatus,
-            "ASSIGNED");
-
-    AgentEntity agent =
-            agentRepository
-                    .findByUser_UserIdAndStatus(
-                            request.getAssignedTo(),
-                            "ACTIVE")
-                    .orElseThrow(() ->
-                            new ResourceNotFoundException(
-                                    "Active agent not found for the assigned user"));
-
-    ServiceAssignmentEntity assignment =
-            new ServiceAssignmentEntity();
-
-    assignment.setServiceRequest(
-            serviceRequest);
-
-    assignment.setAssigneeType(
-            "AGENT");
-
-    assignment.setAgent(
-            agent);
-
-    assignment.setAssignedAt(
-            OffsetDateTime.now());
-
-    assignment.setStatus(
-            "ACTIVE");
-
-    assignment.setAssignmentReason(
-            "Assigned by admin");
-
-    assignment.setCreatedBy(
-            securityService.getCurrentUserId());
-
-    serviceAssignmentRepository.save(
-            assignment);
-
-    serviceRequest.setStatus(
-            "ASSIGNED");
-
-    serviceRequestRepository.save(
-            serviceRequest);
-
-    createStatusHistory(
-            serviceRequest,
-            currentStatus,
-            "ASSIGNED",
-            "Assigned by admin");
+    serviceRequestService.assignAgentForAdmin(serviceRequestId, request.getAssignedTo());
 
     return getAdminServiceRequest(
             serviceRequestId);

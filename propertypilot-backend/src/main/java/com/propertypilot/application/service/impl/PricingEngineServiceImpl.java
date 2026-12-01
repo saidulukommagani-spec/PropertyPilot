@@ -252,6 +252,7 @@ public class PricingEngineServiceImpl implements PricingEngineService {
         estimate.setTaxAmount(tax);
         estimate.setTotalAmount(customerBreakdown.getTotalAmount());
         estimate.setCurrencyCode(currency);
+        captureServiceAdvance(estimate, service);
         estimate.setStatus("ACTIVE");
         estimate.setExpiresAt(now.plusMinutes(30));
         Map<String, Object> snapshot = new LinkedHashMap<>();
@@ -303,6 +304,8 @@ public class PricingEngineServiceImpl implements PricingEngineService {
         response.setDiscountAmount(saved.getDiscountAmount());
         response.setTaxAmount(saved.getTaxAmount());
         response.setTotalAmount(saved.getTotalAmount());
+        response.setAdvancePaymentPercentage(saved.getAdvancePaymentPercentage());
+        response.setRequiredAdvanceAmount(saved.getRequiredAdvanceAmount());
         response.setCurrencyCode(saved.getCurrencyCode());
         response.setStatus(saved.getStatus());
         response.setExpiresAt(saved.getExpiresAt());
@@ -320,6 +323,25 @@ public class PricingEngineServiceImpl implements PricingEngineService {
         response.setTravelDistanceKm(BigDecimal.valueOf(request.getOneWayDistanceKm()).setScale(3, RoundingMode.HALF_UP));
         response.setTravelDistanceMode(customerProfile.get(LaunchPricingParameterCodes.TRAVEL_DISTANCE_MODE));
         return response;
+    }
+
+    private void captureServiceAdvance(PricingEstimateEntity estimate, ServiceEntity service) {
+        if (!Boolean.TRUE.equals(service.getBillable())) {
+            estimate.setAdvancePaymentPercentage(BigDecimal.ZERO.setScale(2));
+            estimate.setRequiredAdvanceAmount(BigDecimal.ZERO.setScale(2));
+            return;
+        }
+        BigDecimal percentage = service.getAdvancePaymentPercentage();
+        if (percentage == null || percentage.signum() < 0
+                || percentage.compareTo(new BigDecimal("100.00")) > 0 || percentage.scale() > 2) {
+            throw new com.propertypilot.web.exception.BusinessException(
+                    "Configure a valid advance percentage before quoting this billable service");
+        }
+        BigDecimal payable = estimate.getTotalAmount().setScale(2, RoundingMode.HALF_UP);
+        BigDecimal advance = payable.multiply(percentage)
+                .divide(new BigDecimal("100"), 2, RoundingMode.HALF_UP);
+        estimate.setAdvancePaymentPercentage(percentage.setScale(2, RoundingMode.UNNECESSARY));
+        estimate.setRequiredAdvanceAmount(advance);
     }
 
     private PricingRuleEntity activePricingRule(ServiceEntity service, OffsetDateTime now) {

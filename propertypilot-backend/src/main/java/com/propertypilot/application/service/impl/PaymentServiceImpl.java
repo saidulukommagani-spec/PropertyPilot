@@ -3,6 +3,8 @@ package com.propertypilot.application.service.impl;
 import com.propertypilot.application.dto.CreatePaymentRequest;
 import com.propertypilot.application.dto.PaymentResponse;
 import com.propertypilot.application.service.PaymentService;
+import com.propertypilot.application.service.PaymentProviderGateway;
+import com.propertypilot.application.service.ServiceRequestService;
 import com.propertypilot.domain.enums.InvoiceStatus;
 import com.propertypilot.domain.enums.PaymentStatus;
 import com.propertypilot.infrastructure.persistence.entity.InvoiceEntity;
@@ -12,6 +14,9 @@ import com.propertypilot.infrastructure.persistence.repository.PaymentRepository
 import com.propertypilot.infrastructure.persistence.repository.CustomerSubscriptionRepository;
 import com.propertypilot.web.exception.BusinessException;
 import com.propertypilot.web.exception.ResourceNotFoundException;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -22,10 +27,11 @@ import java.util.UUID;
 import com.propertypilot.security.SecurityService;
 import com.propertypilot.security.PaymentSettlementVerifier;
 import com.propertypilot.application.dto.PaymentSettlementEvent;
-import org.springframework.dao.DataIntegrityViolationException;
+import com.propertypilot.application.dto.RazorpayCheckoutConfirmationRequest;
+import com.propertypilot.application.dto.RazorpayCheckoutConfirmationResponse;
+import org.springframework.web.server.ResponseStatusException;
 
 @Service
-@Transactional
 public class PaymentServiceImpl
         implements PaymentService {
 
@@ -38,13 +44,22 @@ public class PaymentServiceImpl
             invoiceRepository;
     private final PaymentSettlementVerifier settlementVerifier;
     private final CustomerSubscriptionRepository customerSubscriptionRepository;
+    private final PaymentProviderGateway paymentProviderGateway;
+    private final ServiceRequestService serviceRequestService;
+    private final PaymentIntentCoordinator paymentIntentCoordinator;
+    private final PaymentSettlementCoordinator paymentSettlementCoordinator;
 
+    @Autowired
     public PaymentServiceImpl(
             PaymentRepository paymentRepository,
             InvoiceRepository invoiceRepository,
             SecurityService securityService,
             PaymentSettlementVerifier settlementVerifier,
-            CustomerSubscriptionRepository customerSubscriptionRepository) {
+            CustomerSubscriptionRepository customerSubscriptionRepository,
+            PaymentProviderGateway paymentProviderGateway,
+            ServiceRequestService serviceRequestService,
+            PaymentIntentCoordinator paymentIntentCoordinator,
+            PaymentSettlementCoordinator paymentSettlementCoordinator) {
 
         this.paymentRepository =
                 paymentRepository;
@@ -54,93 +69,51 @@ public class PaymentServiceImpl
         this.securityService = securityService;
         this.settlementVerifier = settlementVerifier;
         this.customerSubscriptionRepository = customerSubscriptionRepository;
+        this.paymentProviderGateway = paymentProviderGateway;
+        this.serviceRequestService = serviceRequestService;
+        this.paymentIntentCoordinator = paymentIntentCoordinator;
+        this.paymentSettlementCoordinator = paymentSettlementCoordinator;
+    }
+
+    /** Retained for focused unit tests that construct the service directly. */
+    public PaymentServiceImpl(PaymentRepository paymentRepository, InvoiceRepository invoiceRepository,
+            SecurityService securityService, PaymentSettlementVerifier settlementVerifier,
+            CustomerSubscriptionRepository customerSubscriptionRepository,
+            PaymentProviderGateway paymentProviderGateway, ServiceRequestService serviceRequestService) {
+        this(paymentRepository, invoiceRepository, securityService, settlementVerifier,
+                customerSubscriptionRepository, paymentProviderGateway, serviceRequestService,
+                new PaymentIntentCoordinator(paymentRepository, invoiceRepository, securityService,
+                        paymentProviderGateway, serviceRequestService),
+                new PaymentSettlementCoordinator(paymentRepository, invoiceRepository,
+                        customerSubscriptionRepository, serviceRequestService));
     }
 
     @Override
     public PaymentResponse recordPayment(
             UUID invoiceId,
             CreatePaymentRequest request) {
-
-        InvoiceEntity invoice =
-                invoiceRepository
-                        .findByIdForUpdate(invoiceId)
-                        .orElseThrow(() ->
-                                new ResourceNotFoundException(
-                                        "Invoice not found"));
-        securityService.validateInvoiceAccess(invoice);
-
-        if (invoice.getStatus() != InvoiceStatus.SENT
-                && invoice.getStatus() != InvoiceStatus.PARTIALLY_PAID
-                && invoice.getStatus() != InvoiceStatus.OVERDUE) {
-            throw new BusinessException("Invoice is not open for payment");
-        }
-        if (request.getProvider() == null || request.getProvider().isBlank()
-                || request.getProviderPaymentId() == null || request.getProviderPaymentId().isBlank()) {
-            throw new BusinessException("Provider and provider payment id are required");
-        }
-        if (paymentRepository.findByProviderAndProviderPaymentId(request.getProvider(), request.getProviderPaymentId()).isPresent()) {
-            throw new BusinessException("Provider payment id has already been registered");
-        }
-        BigDecimal invoiceTotal = invoice.getInvoiceAmount().add(invoice.getTaxAmount());
-        BigDecimal settled = paymentRepository.sumVerifiedSettledAmountByInvoiceAndCurrency(
-                invoiceId, PaymentStatus.SUCCESS, invoice.getCurrencyCode());
-        BigDecimal pending = paymentRepository.sumAmountByInvoiceAndStatus(invoiceId, PaymentStatus.PENDING);
-        if (request.getAmount().compareTo(BigDecimal.ZERO) <= 0
-                || request.getAmount().add(settled).add(pending).compareTo(invoiceTotal) > 0) {
-            throw new BusinessException("Payment amount exceeds the outstanding invoice balance");
-        }
-
-        PaymentEntity payment =
-                new PaymentEntity();
-
-        payment.setCustomer(
-                invoice.getCustomer());
-
-        payment.setInvoice(
-                invoice);
-
-        payment.setEntityType(
-                invoice.getEntityType());
-
-        payment.setEntityId(
-                invoice.getEntityId());
-
-        payment.setAmount(
-                request.getAmount());
-
-        payment.setCurrencyCode(
-                invoice.getCurrencyCode());
-
-        payment.setPaymentMethod(
-                request.getPaymentMethod());
-
-        payment.setProvider(
-                request.getProvider());
-
-        payment.setProviderPaymentId(
-                request.getProviderPaymentId());
-
-        payment.setPaymentDate(
-                OffsetDateTime.now());
-
-        payment.setPaymentStatus(PaymentStatus.PENDING);
-
-        payment.setIdempotencyKey(
-                UUID.randomUUID()
-                        .toString());
-
-        PaymentEntity saved;
+        PaymentIntentCoordinator.Reservation reservation = paymentIntentCoordinator.reserve(invoiceId, request);
+        if (!reservation.createOrder()) return checkoutFields(reservation.response());
         try {
-            saved = paymentRepository.saveAndFlush(payment);
-        } catch (org.springframework.dao.DataIntegrityViolationException exception) {
-            throw new BusinessException("Provider payment id has already been registered");
+            PaymentProviderGateway.CheckoutSession order = paymentProviderGateway.createOrder(
+                    reservation.paymentId(), reservation.receipt(), reservation.amount(), reservation.currencyCode());
+            return checkoutFields(paymentIntentCoordinator.orderCreated(reservation.paymentId(), order));
+        } catch (RuntimeException providerOrPersistenceFailure) {
+            try {
+                paymentIntentCoordinator.markOrderUnknown(reservation.paymentId());
+            } catch (RuntimeException ignored) {
+                // The committed CREATING state is also treated as reconciliation-required after interruption.
+            }
+            if (providerOrPersistenceFailure instanceof ResponseStatusException statusException) {
+                throw statusException;
+            }
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                    "Payment order status is unknown and requires reconciliation");
         }
-
-        return mapPayment(
-                saved);
     }
 
     @Override
+    @Transactional
     public PaymentResponse confirmSettlement(String rawBody, String signature) {
         PaymentSettlementEvent event = settlementVerifier.verify(rawBody, signature);
         if (event.eventId() == null || event.eventId().isBlank()
@@ -150,78 +123,61 @@ public class PaymentServiceImpl
                 || event.settledAt() == null || event.status() == null) {
             throw new BusinessException("Settlement event is missing required fields");
         }
-        var priorEvent = paymentRepository.findByProviderEventId(event.eventId());
-        if (priorEvent.isPresent()) {
-            PaymentEntity priorPayment = priorEvent.get();
-            if (!matchesSettlementEvent(priorPayment, event)) {
-                throw new BusinessException("Settlement event id was already used with different payment facts");
-            }
-            return mapPayment(priorPayment);
-        }
-        UUID invoiceId = paymentRepository
-                .findInvoiceIdByProviderAndProviderPaymentId(event.provider(), event.providerPaymentId())
-                .orElseThrow(() -> new ResourceNotFoundException("Pending payment not found"));
-        InvoiceEntity invoice = invoiceRepository.findByIdForUpdate(invoiceId)
-                .orElseThrow(() -> new ResourceNotFoundException("Invoice not found"));
-        PaymentEntity payment = paymentRepository
-                .findByProviderAndProviderPaymentIdForUpdate(event.provider(), event.providerPaymentId())
-                .orElseThrow(() -> new ResourceNotFoundException("Pending payment not found"));
-        if (event.eventId().equals(payment.getProviderEventId())) {
-            return mapPayment(payment);
-        }
-        if (!event.invoiceId().equals(invoice.getInvoiceId())
-                || !payment.getInvoice().getInvoiceId().equals(invoice.getInvoiceId())
-                || payment.getAmount().compareTo(event.amount()) != 0
-                || !payment.getCurrencyCode().trim().equalsIgnoreCase(event.currencyCode().trim())) {
-            throw new BusinessException("Settlement facts do not match the registered payment");
-        }
-        if (payment.getPaymentStatus() != PaymentStatus.PENDING) {
-            throw new BusinessException("Only pending payments can be settled");
-        }
-        payment.setProviderEventId(event.eventId());
-        payment.setPaymentDate(event.settledAt());
-        if ("SUCCEEDED".equalsIgnoreCase(event.status()) || "SUCCESS".equalsIgnoreCase(event.status())) {
-            BigDecimal total = invoice.getInvoiceAmount().add(invoice.getTaxAmount());
-            BigDecimal priorSettled = paymentRepository.sumVerifiedSettledAmountByInvoiceAndCurrency(
-                    invoice.getInvoiceId(), PaymentStatus.SUCCESS, invoice.getCurrencyCode());
-            if (priorSettled.add(payment.getAmount()).compareTo(total) > 0) {
-                throw new BusinessException("Settlement exceeds the invoice balance");
-            }
-            payment.setPaymentStatus(PaymentStatus.SUCCESS);
-            payment.setSettledAt(event.settledAt());
-            BigDecimal newSettled = priorSettled.add(payment.getAmount());
-            if (newSettled.compareTo(total) >= 0) {
-                invoice.setStatus(InvoiceStatus.PAID);
-                invoice.setPaidAt(event.settledAt());
-            } else if (invoice.getDueAt() != null && invoice.getDueAt().isBefore(OffsetDateTime.now())) {
-                invoice.setStatus(InvoiceStatus.OVERDUE);
-            } else {
-                invoice.setStatus(InvoiceStatus.PARTIALLY_PAID);
-            }
-        } else if ("FAILED".equalsIgnoreCase(event.status())) {
-            payment.setPaymentStatus(PaymentStatus.FAILED);
-            payment.setFailureReason(event.failureReason());
-        } else {
-            throw new BusinessException("Unsupported settlement status");
-        }
+        return paymentSettlementCoordinator.settleEvent(event);
+    }
+
+    @Override
+    public RazorpayCheckoutConfirmationResponse confirmRazorpayCheckout(UUID paymentId,
+            RazorpayCheckoutConfirmationRequest request) {
+        PaymentEntity payment = paymentRepository.findByPaymentIdWithInvoiceAndCustomer(paymentId)
+                .orElseThrow(() -> new ResourceNotFoundException("Payment not found"));
+        securityService.validateInvoiceAccess(payment.getInvoice());
+        if (!"RAZORPAY".equalsIgnoreCase(payment.getProvider()))
+            throw new BusinessException("Payment is not a Razorpay Checkout intent");
+        if (payment.getProviderOrderStatus() == com.propertypilot.domain.enums.ProviderOrderStatus.CREATING
+                || payment.getProviderOrderStatus() == com.propertypilot.domain.enums.ProviderOrderStatus.UNKNOWN)
+            return new RazorpayCheckoutConfirmationResponse(RazorpayCheckoutConfirmationResponse.Outcome.PENDING,
+                    mapPayment(payment));
+        String expectedOrderId = payment.getProviderOrderId();
+        if (payment.getProviderOrderStatus() != com.propertypilot.domain.enums.ProviderOrderStatus.READY
+                || expectedOrderId == null || expectedOrderId.isBlank())
+            throw new BusinessException("Razorpay Order is not ready for confirmation");
+        if (!expectedOrderId.equals(request.razorpayOrderId())
+                || !paymentProviderGateway.verifyCheckoutSignature(expectedOrderId,
+                        request.razorpayPaymentId(), request.razorpaySignature()))
+            return new RazorpayCheckoutConfirmationResponse(RazorpayCheckoutConfirmationResponse.Outcome.REJECTED,
+                    mapPayment(payment), "Razorpay Checkout confirmation was rejected");
+        PaymentProviderGateway.ProviderPayment providerPayment;
         try {
-            paymentRepository.saveAndFlush(payment);
-        } catch (DataIntegrityViolationException exception) {
-            throw new BusinessException("Settlement event was already processed");
+            providerPayment = paymentProviderGateway.fetchPayment(request.razorpayPaymentId());
+        } catch (com.propertypilot.infrastructure.payment.RazorpayProviderException unavailable) {
+            return new RazorpayCheckoutConfirmationResponse(RazorpayCheckoutConfirmationResponse.Outcome.PENDING,
+                    mapPayment(payment));
         }
-        invoiceRepository.save(invoice);
-            if (invoice.getStatus() == InvoiceStatus.PAID
-                    && invoice.getEntityType() == com.propertypilot.domain.enums.BillingEntityType.SUBSCRIPTION
-                    && invoice.getInvoiceType() == com.propertypilot.domain.enums.InvoiceType.SUBSCRIPTION_FEE) {
-                customerSubscriptionRepository.findById(invoice.getEntityId()).ifPresent(subscription -> {
-                    if ("PENDING".equalsIgnoreCase(subscription.getStatus())
-                            && subscription.getCustomer().getCustomerId().equals(invoice.getCustomer().getCustomerId())) {
-                        subscription.setStatus("ACTIVE");
-                        customerSubscriptionRepository.save(subscription);
-                    }
-                });
-            }
-        return mapPayment(payment);
+        if (providerPayment == null || !request.razorpayPaymentId().equals(providerPayment.id())
+                || !expectedOrderId.equals(providerPayment.orderId())
+                || providerPayment.amountMinorUnits() != payment.getAmount().movePointRight(2).longValueExact()
+                || !"INR".equalsIgnoreCase(providerPayment.currencyCode()))
+            return new RazorpayCheckoutConfirmationResponse(RazorpayCheckoutConfirmationResponse.Outcome.REJECTED,
+                    mapPayment(payment), "Razorpay Payment facts do not match the local payment intent");
+        if ("failed".equalsIgnoreCase(providerPayment.status()) && !providerPayment.captured()) {
+            PaymentResponse failed = paymentSettlementCoordinator.markProviderFailed(paymentId,
+                    expectedOrderId, providerPayment);
+            return new RazorpayCheckoutConfirmationResponse(RazorpayCheckoutConfirmationResponse.Outcome.FAILED, failed);
+        }
+        if (!"captured".equalsIgnoreCase(providerPayment.status()) || !providerPayment.captured())
+            return new RazorpayCheckoutConfirmationResponse(RazorpayCheckoutConfirmationResponse.Outcome.PENDING,
+                    mapPayment(payment));
+        PaymentResponse settled = paymentSettlementCoordinator.settleCapturedCheckout(paymentId, providerPayment);
+        return new RazorpayCheckoutConfirmationResponse(RazorpayCheckoutConfirmationResponse.Outcome.SUCCESS, settled);
+    }
+
+    private PaymentResponse checkoutFields(PaymentResponse response) {
+        if ("RAZORPAY".equalsIgnoreCase(response.getProvider())
+                && "READY".equals(response.getProviderOrderStatus())
+                && response.getProviderOrderId() != null)
+            response.setPublicKeyId(paymentProviderGateway.publicKeyId());
+        return response;
     }
 
     @Override
@@ -267,47 +223,7 @@ public class PaymentServiceImpl
 
     private PaymentResponse mapPayment(
             PaymentEntity entity) {
-
-        PaymentResponse response =
-                new PaymentResponse();
-
-        response.setPaymentId(
-                entity.getPaymentId());
-
-        response.setInvoiceId(
-                entity.getInvoice()
-                        .getInvoiceId());
-
-        response.setCustomerId(
-                entity.getCustomer()
-                        .getCustomerId());
-
-        response.setCustomerName(entity.getCustomer().getUser() == null
-                ? null : entity.getCustomer().getUser().getFullName());
-        response.setInvoiceNumber(entity.getInvoice() == null ? null : entity.getInvoice().getInvoiceNumber());
-
-        response.setAmount(
-                entity.getAmount());
-
-        response.setCurrencyCode(entity.getCurrencyCode());
-
-        response.setPaymentMethod(
-                entity.getPaymentMethod());
-
-        response.setPaymentStatus(
-                entity.getPaymentStatus());
-
-        response.setProvider(
-                entity.getProvider());
-
-        response.setProviderPaymentId(
-                entity.getProviderPaymentId());
-
-        response.setPaymentDate(
-                entity.getPaymentDate());
-        response.setSettledAt(entity.getSettledAt());
-
-        return response;
+        return PaymentResponseMapper.map(entity);
     }
 
     private boolean matchesSettlementEvent(PaymentEntity payment, PaymentSettlementEvent event) {
@@ -319,7 +235,9 @@ public class PaymentServiceImpl
         } else {
             return false;
         }
-        return payment.getProvider() != null
+        return event.eventId() != null
+                && event.eventId().equals(payment.getProviderEventId())
+                && payment.getProvider() != null
                 && payment.getProvider().trim().equalsIgnoreCase(event.provider().trim())
                 && payment.getProviderPaymentId() != null
                 && payment.getProviderPaymentId().equals(event.providerPaymentId())
@@ -331,6 +249,7 @@ public class PaymentServiceImpl
                 && payment.getCurrencyCode().trim().equalsIgnoreCase(event.currencyCode().trim())
                 && expectedStatus == payment.getPaymentStatus()
                 && event.settledAt().equals(payment.getPaymentDate())
+                && (expectedStatus != PaymentStatus.SUCCESS || event.settledAt().equals(payment.getSettledAt()))
                 && java.util.Objects.equals(payment.getFailureReason(), event.failureReason());
     }
 }

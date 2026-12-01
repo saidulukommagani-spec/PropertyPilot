@@ -153,6 +153,15 @@ public class ServiceCatalogConfigurationServiceImpl implements ServiceCatalogCon
     }
 
     private void validatePolicy(ServiceConfigurationRequest request) {
+        if (Boolean.TRUE.equals(request.getBillable()) && request.getAdvancePaymentPercentage() == null) {
+            throw new BusinessException("Configure an advance percentage for every billable service");
+        }
+        if (request.getAdvancePaymentPercentage() != null
+                && (request.getAdvancePaymentPercentage().signum() < 0
+                || request.getAdvancePaymentPercentage().compareTo(new java.math.BigDecimal("100.00")) > 0
+                || request.getAdvancePaymentPercentage().scale() > 2)) {
+            throw new BusinessException("Advance percentage must be between 0 and 100 with at most two decimal places");
+        }
         if (request.getEligiblePropertyTypes() == null || request.getConditionalPropertyTypes() == null) {
             throw new BusinessException("Set eligible and conditional property types before saving the service");
         }
@@ -195,6 +204,7 @@ public class ServiceCatalogConfigurationServiceImpl implements ServiceCatalogCon
         entity.setCatalogNotes(blankToNull(request.getCatalogNotes()));
         entity.setConditionalPropertyTypes(normalizePropertyTypes(request.getConditionalPropertyTypes()).toArray(String[]::new));
         entity.setBasePrice(request.getBasePrice());
+        entity.setAdvancePaymentPercentage(request.getAdvancePaymentPercentage());
         entity.setActiveFlag(request.getActiveFlag());
         entity.setRequiresVisit(request.getRequiresVisit());
         entity.setVisitMandatory(request.getVisitMandatory());
@@ -215,7 +225,7 @@ public class ServiceCatalogConfigurationServiceImpl implements ServiceCatalogCon
                 entity.getDeliveryPolicy(), entity.getFrequency(), entity.getCatalogNotes(),
                 eligiblePropertyTypes(entity), java.util.Arrays.stream(
                         entity.getConditionalPropertyTypes() == null ? new String[0] : entity.getConditionalPropertyTypes()).toList(),
-                entity.getBasePrice(), entity.getActiveFlag(),
+                entity.getBasePrice(), entity.getAdvancePaymentPercentage(), entity.getActiveFlag(),
                 entity.getRequiresVisit(), entity.getVisitMandatory(), entity.getMaxVisitsAllowed(),
                 entity.getRequiresGps(), entity.getGpsRadiusKm(), entity.getRequiresBeforePhoto(), entity.getRequiresAfterPhoto(),
                 entity.getRequiresSignature(), entity.getRequiresDocumentUpload(), entity.getRemote(),

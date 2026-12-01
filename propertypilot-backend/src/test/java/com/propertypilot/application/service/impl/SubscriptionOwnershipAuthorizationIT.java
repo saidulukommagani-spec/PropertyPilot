@@ -28,6 +28,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 /** Verifies customer ownership through the real JWT, MVC, service, and PostgreSQL paths. */
 @Testcontainers
+@org.springframework.context.annotation.Import(DisableScheduledJobsTestConfiguration.class)
 @SpringBootTest(properties = {
         "spring.jpa.hibernate.ddl-auto=validate",
         "spring.flyway.enabled=true",

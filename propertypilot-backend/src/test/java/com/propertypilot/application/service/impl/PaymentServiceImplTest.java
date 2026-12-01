@@ -2,9 +2,12 @@ package com.propertypilot.application.service.impl;
 
 import com.propertypilot.application.dto.CreatePaymentRequest;
 import com.propertypilot.application.dto.PaymentSettlementEvent;
+import com.propertypilot.application.service.PaymentProviderGateway;
+import com.propertypilot.application.service.ServiceRequestService;
 import com.propertypilot.domain.enums.InvoiceStatus;
 import com.propertypilot.domain.enums.PaymentMethod;
 import com.propertypilot.domain.enums.PaymentStatus;
+import com.propertypilot.domain.enums.ProviderOrderStatus;
 import com.propertypilot.infrastructure.persistence.entity.CustomerEntity;
 import com.propertypilot.infrastructure.persistence.entity.InvoiceEntity;
 import com.propertypilot.infrastructure.persistence.entity.PaymentEntity;
@@ -22,15 +25,22 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.hibernate.exception.ConstraintViolationException;
+
+import java.sql.SQLException;
 
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -44,24 +54,37 @@ class PaymentServiceImplTest {
     @Mock private SecurityService securityService;
     @Mock private PaymentSettlementVerifier settlementVerifier;
     @Mock private CustomerSubscriptionRepository customerSubscriptionRepository;
+    @Mock private PaymentProviderGateway paymentProviderGateway;
+    @Mock private ServiceRequestService serviceRequestService;
 
     private PaymentServiceImpl service;
 
     @BeforeEach
     void setUp() {
-        service = new PaymentServiceImpl(paymentRepository, invoiceRepository, securityService, settlementVerifier, customerSubscriptionRepository);
+        service = new PaymentServiceImpl(paymentRepository, invoiceRepository, securityService, settlementVerifier,
+                customerSubscriptionRepository, paymentProviderGateway, serviceRequestService);
     }
 
     @Test
     void recordPaymentCreatesPendingPaymentWithoutSettlingInvoice() {
         InvoiceEntity invoice = openInvoice();
         CreatePaymentRequest request = paymentRequest(new BigDecimal("1000.00"));
-        PaymentEntity saved = pendingPayment(invoice, request);
+        AtomicReference<PaymentEntity> persisted = new AtomicReference<>();
         when(invoiceRepository.findByIdForUpdate(invoice.getInvoiceId())).thenReturn(Optional.of(invoice));
-        when(paymentRepository.findByProviderAndProviderPaymentId("PROVIDER", "TX-1")).thenReturn(Optional.empty());
+        when(paymentRepository.findByIdempotencyKey(request.getIdempotencyKey())).thenReturn(Optional.empty());
+        when(paymentProviderGateway.providerName()).thenReturn("PROVIDER");
+        when(paymentProviderGateway.createOrder(any(UUID.class), anyString(), eq(request.getAmount()), eq("INR")))
+                .thenAnswer(invocation -> new PaymentProviderGateway.CheckoutSession("PROVIDER", "order_1", 100000L, "INR"));
         when(paymentRepository.sumVerifiedSettledAmountByInvoiceAndCurrency(invoice.getInvoiceId(), PaymentStatus.SUCCESS, "INR")).thenReturn(BigDecimal.ZERO);
         when(paymentRepository.sumAmountByInvoiceAndStatus(invoice.getInvoiceId(), PaymentStatus.PENDING)).thenReturn(BigDecimal.ZERO);
-        when(paymentRepository.saveAndFlush(any(PaymentEntity.class))).thenReturn(saved);
+        when(paymentRepository.saveAndFlush(any(PaymentEntity.class))).thenAnswer(invocation -> {
+            PaymentEntity payment = invocation.getArgument(0);
+            if (payment.getPaymentId() == null) payment.setPaymentId(UUID.randomUUID());
+            persisted.set(payment);
+            return payment;
+        });
+        when(paymentRepository.findByPaymentIdForUpdate(any(UUID.class)))
+                .thenAnswer(invocation -> Optional.ofNullable(persisted.get()));
 
         var response = service.recordPayment(invoice.getInvoiceId(), request);
 
@@ -69,9 +92,83 @@ class PaymentServiceImplTest {
         assertThat(response.getCurrencyCode()).isEqualTo("INR");
         assertThat(response.getInvoiceNumber()).isEqualTo(invoice.getInvoiceNumber());
         assertThat(response.getCustomerName()).isEqualTo(invoice.getCustomer().getUser().getFullName());
+        assertThat(response.getProviderPaymentId()).isNull();
+        assertThat(persisted.get().getProviderOrderId()).isEqualTo("order_1");
+        assertThat(persisted.get().getProviderOrderStatus()).isEqualTo(ProviderOrderStatus.READY);
+        assertThat(persisted.get().getIdempotencyKey()).isEqualTo(request.getIdempotencyKey());
+        assertThat(persisted.get().getPaymentId()).isNotNull();
         verify(paymentRepository).sumVerifiedSettledAmountByInvoiceAndCurrency(invoice.getInvoiceId(), PaymentStatus.SUCCESS, "INR");
         verify(paymentRepository, never()).sumAmountByInvoiceAndStatus(invoice.getInvoiceId(), PaymentStatus.SUCCESS);
         verify(invoiceRepository, never()).save(any(InvoiceEntity.class));
+    }
+
+    @Test
+    void verifiedCapturedCheckoutSettlesOnlyAfterProviderFactsMatch() {
+        InvoiceEntity invoice = openInvoice();
+        CreatePaymentRequest request = paymentRequest(new BigDecimal("1000.00"));
+        PaymentEntity payment = pendingPayment(invoice, request);
+        payment.setProvider("RAZORPAY");
+        payment.setProviderPaymentId(null);
+        payment.setProviderOrderId("order_123");
+        when(paymentRepository.findByPaymentIdWithInvoiceAndCustomer(payment.getPaymentId()))
+                .thenReturn(Optional.of(payment));
+        when(paymentRepository.findInvoiceIdByPaymentId(payment.getPaymentId()))
+                .thenReturn(Optional.of(invoice.getInvoiceId()));
+        when(paymentRepository.findByPaymentIdForUpdate(payment.getPaymentId())).thenReturn(Optional.of(payment));
+        when(invoiceRepository.findByIdForUpdate(invoice.getInvoiceId())).thenReturn(Optional.of(invoice));
+        when(paymentRepository.sumVerifiedSettledAmountByInvoiceAndCurrency(invoice.getInvoiceId(), PaymentStatus.SUCCESS, "INR"))
+                .thenReturn(BigDecimal.ZERO);
+        when(paymentRepository.saveAndFlush(payment)).thenReturn(payment);
+        when(paymentProviderGateway.verifyCheckoutSignature("order_123", "pay_123", "signature")).thenReturn(true);
+        when(paymentProviderGateway.fetchPayment("pay_123")).thenReturn(new PaymentProviderGateway.ProviderPayment(
+                "pay_123", "order_123", 100000L, "INR", "captured", true, "upi"));
+
+        var result = service.confirmRazorpayCheckout(payment.getPaymentId(),
+                new com.propertypilot.application.dto.RazorpayCheckoutConfirmationRequest(
+                        "order_123", "pay_123", "signature"));
+
+        assertThat(result.outcome()).isEqualTo(
+                com.propertypilot.application.dto.RazorpayCheckoutConfirmationResponse.Outcome.SUCCESS);
+        assertThat(payment.getPaymentStatus()).isEqualTo(PaymentStatus.SUCCESS);
+        assertThat(payment.getProviderPaymentId()).isEqualTo("pay_123");
+        assertThat(payment.getProviderPaymentMethod()).isEqualTo("UPI");
+        assertThat(invoice.getStatus()).isEqualTo(InvoiceStatus.PAID);
+        verify(paymentProviderGateway).verifyCheckoutSignature("order_123", "pay_123", "signature");
+        verify(paymentProviderGateway).fetchPayment("pay_123");
+    }
+
+    @Test
+    void authorizedCheckoutRemainsPendingAndDoesNotSettle() {
+        InvoiceEntity invoice = openInvoice();
+        PaymentEntity payment = pendingPayment(invoice, paymentRequest(new BigDecimal("1000.00")));
+        payment.setProvider("RAZORPAY"); payment.setProviderPaymentId(null); payment.setProviderOrderId("order_123");
+        when(paymentRepository.findByPaymentIdWithInvoiceAndCustomer(payment.getPaymentId())).thenReturn(Optional.of(payment));
+        when(paymentProviderGateway.verifyCheckoutSignature("order_123", "pay_123", "signature")).thenReturn(true);
+        when(paymentProviderGateway.fetchPayment("pay_123")).thenReturn(new PaymentProviderGateway.ProviderPayment(
+                "pay_123", "order_123", 100000L, "INR", "authorized", false, "card"));
+        var result = service.confirmRazorpayCheckout(payment.getPaymentId(),
+                new com.propertypilot.application.dto.RazorpayCheckoutConfirmationRequest("order_123", "pay_123", "signature"));
+        assertThat(result.outcome()).isEqualTo(
+                com.propertypilot.application.dto.RazorpayCheckoutConfirmationResponse.Outcome.PENDING);
+        assertThat(payment.getPaymentStatus()).isEqualTo(PaymentStatus.PENDING);
+        verify(paymentRepository, never()).saveAndFlush(any(PaymentEntity.class));
+    }
+
+    @Test
+    void invalidCheckoutSignatureIsRejectedBeforeProviderFetch() {
+        InvoiceEntity invoice = openInvoice();
+        PaymentEntity payment = pendingPayment(invoice, paymentRequest(new BigDecimal("1000.00")));
+        payment.setProvider("RAZORPAY"); payment.setProviderPaymentId(null); payment.setProviderOrderId("order_123");
+        when(paymentRepository.findByPaymentIdWithInvoiceAndCustomer(payment.getPaymentId())).thenReturn(Optional.of(payment));
+        when(paymentProviderGateway.verifyCheckoutSignature("order_123", "pay_123", "bad-signature")).thenReturn(false);
+        var result = service.confirmRazorpayCheckout(payment.getPaymentId(),
+                new com.propertypilot.application.dto.RazorpayCheckoutConfirmationRequest(
+                        "order_123", "pay_123", "bad-signature"));
+        assertThat(result.outcome()).isEqualTo(
+                com.propertypilot.application.dto.RazorpayCheckoutConfirmationResponse.Outcome.REJECTED);
+        assertThat(payment.getPaymentStatus()).isEqualTo(PaymentStatus.PENDING);
+        verify(paymentProviderGateway, never()).fetchPayment(anyString());
+        verify(paymentRepository, never()).saveAndFlush(any(PaymentEntity.class));
     }
 
     @Test
@@ -91,35 +188,143 @@ class PaymentServiceImplTest {
     }
 
     @Test
-    void recordPaymentRejectsDuplicateProviderTransaction() {
+    void recordPaymentRejectsIdempotencyKeyReuseWithDifferentFacts() {
         InvoiceEntity invoice = openInvoice();
         CreatePaymentRequest request = paymentRequest(new BigDecimal("1000.00"));
+        PaymentEntity existing = new PaymentEntity();
+        existing.setInvoice(invoice);
+        existing.setAmount(new BigDecimal("999.00"));
+        existing.setPaymentMethod(PaymentMethod.UPI);
         when(invoiceRepository.findByIdForUpdate(invoice.getInvoiceId())).thenReturn(Optional.of(invoice));
-        when(paymentRepository.findByProviderAndProviderPaymentId("PROVIDER", "TX-1"))
-                .thenReturn(Optional.of(new PaymentEntity()));
+        when(paymentRepository.findByIdempotencyKey(request.getIdempotencyKey())).thenReturn(Optional.of(existing));
 
         assertThatThrownBy(() -> service.recordPayment(invoice.getInvoiceId(), request))
                 .isInstanceOf(BusinessException.class)
-                .hasMessage("Provider payment id has already been registered");
+                .hasMessage("Idempotency key was already used with different payment facts");
     }
 
     @Test
-    void recordPaymentTranslatesConcurrentProviderReferenceCollision() {
+    void recordPaymentTranslatesConcurrentIdempotencyCollision() {
         InvoiceEntity invoice = openInvoice();
         CreatePaymentRequest request = paymentRequest(new BigDecimal("100.00"));
-        when(invoiceRepository.findByIdForUpdate(invoice.getInvoiceId())).thenReturn(Optional.of(invoice));
-        when(paymentRepository.findByProviderAndProviderPaymentId("PROVIDER", "TX-1")).thenReturn(Optional.empty());
-        when(paymentRepository.sumVerifiedSettledAmountByInvoiceAndCurrency(invoice.getInvoiceId(), PaymentStatus.SUCCESS, "INR"))
-                .thenReturn(BigDecimal.ZERO);
-        when(paymentRepository.sumAmountByInvoiceAndStatus(invoice.getInvoiceId(), PaymentStatus.PENDING))
-                .thenReturn(BigDecimal.ZERO);
-        when(paymentRepository.saveAndFlush(any(PaymentEntity.class)))
-                .thenThrow(new DataIntegrityViolationException("provider reference already exists"));
+        DataIntegrityViolationException insertFailure = integrityViolation(
+                "uq_payments_idempotency_key", "23505");
+        prepareNewIntentReservation(invoice, request, insertFailure);
 
         assertThatThrownBy(() -> service.recordPayment(invoice.getInvoiceId(), request))
                 .isInstanceOf(BusinessException.class)
-                .hasMessage("Provider payment id has already been registered");
+                .hasMessage("Payment intent already exists; retry with the same idempotency key")
+                .hasCause(insertFailure);
         verify(invoiceRepository, never()).save(any(InvoiceEntity.class));
+    }
+
+    @Test
+    void recordPaymentDoesNotMislabelUnrelatedUniqueConstraintViolation() {
+        assertUnrelatedPaymentInsertFailureIsPreserved(integrityViolation("uq_payments_provider_id", "23505"));
+    }
+
+    @Test
+    void recordPaymentDoesNotMislabelForeignKeyViolation() {
+        assertUnrelatedPaymentInsertFailureIsPreserved(integrityViolation("fk_payments_customer", "23503"));
+    }
+
+    @Test
+    void recordPaymentDoesNotMislabelCheckConstraintViolation() {
+        assertUnrelatedPaymentInsertFailureIsPreserved(integrityViolation("ck_payments_currency", "23514"));
+    }
+
+    private void assertUnrelatedPaymentInsertFailureIsPreserved(DataIntegrityViolationException insertFailure) {
+        InvoiceEntity invoice = openInvoice();
+        CreatePaymentRequest request = paymentRequest(new BigDecimal("100.00"));
+        prepareNewIntentReservation(invoice, request, insertFailure);
+
+        assertThatThrownBy(() -> service.recordPayment(invoice.getInvoiceId(), request))
+                .isSameAs(insertFailure);
+    }
+
+    private void prepareNewIntentReservation(InvoiceEntity invoice, CreatePaymentRequest request,
+            DataIntegrityViolationException insertFailure) {
+        when(invoiceRepository.findByIdForUpdate(invoice.getInvoiceId())).thenReturn(Optional.of(invoice));
+        when(paymentRepository.findByIdempotencyKey(request.getIdempotencyKey())).thenReturn(Optional.empty());
+        when(paymentProviderGateway.providerName()).thenReturn("PROVIDER");
+        when(paymentRepository.sumVerifiedSettledAmountByInvoiceAndCurrency(invoice.getInvoiceId(),
+                PaymentStatus.SUCCESS, "INR")).thenReturn(BigDecimal.ZERO);
+        when(paymentRepository.sumAmountByInvoiceAndStatus(invoice.getInvoiceId(), PaymentStatus.PENDING))
+                .thenReturn(BigDecimal.ZERO);
+        when(paymentRepository.saveAndFlush(any(PaymentEntity.class))).thenThrow(insertFailure);
+    }
+
+    private static DataIntegrityViolationException integrityViolation(String constraintName, String sqlState) {
+        ConstraintViolationException databaseFailure = new ConstraintViolationException(
+                "Payment insert rejected", new SQLException("Payment insert rejected", sqlState),
+                "insert into payments (...) values (...) ", constraintName);
+        return new DataIntegrityViolationException("Payment insert rejected", databaseFailure);
+    }
+
+    @Test
+    void repeatedInitiationWithSameKeyReturnsExistingPendingCheckoutWithoutCallingProviderAgain() {
+        InvoiceEntity invoice = openInvoice();
+        CreatePaymentRequest request = paymentRequest(new BigDecimal("100.00"));
+        PaymentEntity existing = pendingPayment(invoice, request);
+        when(invoiceRepository.findByIdForUpdate(invoice.getInvoiceId())).thenReturn(Optional.of(invoice));
+        when(paymentRepository.findByIdempotencyKey(request.getIdempotencyKey())).thenReturn(Optional.of(existing));
+        when(paymentProviderGateway.providerName()).thenReturn("PROVIDER");
+
+        var response = service.recordPayment(invoice.getInvoiceId(), request);
+
+        assertThat(response.getPaymentId()).isEqualTo(existing.getPaymentId());
+        assertThat(response.getCheckoutUrl()).isEqualTo(existing.getProviderCheckoutUrl());
+        verify(paymentProviderGateway, never()).createOrder(any(UUID.class), anyString(), any(BigDecimal.class), anyString());
+        verify(paymentRepository, never()).saveAndFlush(any(PaymentEntity.class));
+    }
+
+    @Test
+    void ambiguousProviderInitiationPersistsUnknownOrderAndDoesNotRetryOnSameKey() {
+        InvoiceEntity invoice = openInvoice();
+        CreatePaymentRequest request = paymentRequest(new BigDecimal("100.00"));
+        AtomicReference<PaymentEntity> persisted = new AtomicReference<>();
+        when(invoiceRepository.findByIdForUpdate(invoice.getInvoiceId())).thenReturn(Optional.of(invoice));
+        when(paymentRepository.findByIdempotencyKey(request.getIdempotencyKey()))
+                .thenAnswer(invocation -> Optional.ofNullable(persisted.get()));
+        when(paymentProviderGateway.providerName()).thenReturn("PROVIDER");
+        when(paymentRepository.sumVerifiedSettledAmountByInvoiceAndCurrency(invoice.getInvoiceId(),
+                PaymentStatus.SUCCESS, "INR")).thenReturn(BigDecimal.ZERO);
+        when(paymentRepository.sumAmountByInvoiceAndStatus(invoice.getInvoiceId(), PaymentStatus.PENDING))
+                .thenReturn(BigDecimal.ZERO);
+        when(paymentProviderGateway.createOrder(any(UUID.class), anyString(), eq(request.getAmount()), eq("INR")))
+                .thenThrow(new org.springframework.web.server.ResponseStatusException(
+                        org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE));
+        when(paymentRepository.saveAndFlush(any(PaymentEntity.class))).thenAnswer(invocation -> {
+            PaymentEntity payment = invocation.getArgument(0);
+            if (payment.getPaymentId() == null) payment.setPaymentId(UUID.randomUUID());
+            persisted.set(payment);
+            return payment;
+        });
+        when(paymentRepository.findByPaymentIdForUpdate(any(UUID.class)))
+                .thenAnswer(invocation -> Optional.ofNullable(persisted.get()));
+
+        assertThatThrownBy(() -> service.recordPayment(invoice.getInvoiceId(), request))
+                .isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
+        assertThat(persisted.get().getPaymentStatus()).isEqualTo(PaymentStatus.PENDING);
+        assertThat(persisted.get().getProviderOrderStatus()).isEqualTo(ProviderOrderStatus.UNKNOWN);
+        verify(paymentRepository, org.mockito.Mockito.times(2)).saveAndFlush(any(PaymentEntity.class));
+
+        var retry = service.recordPayment(invoice.getInvoiceId(), request);
+        assertThat(retry.getPaymentId()).isEqualTo(persisted.get().getPaymentId());
+        verify(paymentProviderGateway, org.mockito.Mockito.times(1))
+                .createOrder(any(UUID.class), anyString(), eq(request.getAmount()), eq("INR"));
+    }
+
+    @Test
+    void paymentIntentRejectsFractionsBeyondCurrencyPrecisionBeforeProviderCall() {
+        InvoiceEntity invoice = openInvoice();
+        CreatePaymentRequest request = paymentRequest(new BigDecimal("1.001"));
+        when(invoiceRepository.findByIdForUpdate(invoice.getInvoiceId())).thenReturn(Optional.of(invoice));
+
+        assertThatThrownBy(() -> service.recordPayment(invoice.getInvoiceId(), request))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("two currency decimal places");
+        verifyNoInteractions(paymentProviderGateway);
     }
 
     @Test
@@ -148,6 +353,16 @@ class PaymentServiceImplTest {
         verify(paymentRepository).sumVerifiedSettledAmountByInvoiceAndCurrency(invoice.getInvoiceId(), PaymentStatus.SUCCESS, "INR");
         verify(paymentRepository, never()).sumAmountByInvoiceAndStatus(invoice.getInvoiceId(), PaymentStatus.SUCCESS);
         verify(invoiceRepository).save(invoice);
+    }
+
+    @Test
+    void genericSettlementCannotSettleRazorpayPayments() {
+        PaymentSettlementEvent event = new PaymentSettlementEvent("event-rzp", "RAZORPAY", "pay_1",
+                UUID.randomUUID(), BigDecimal.ONE, "INR", "SUCCESS", OffsetDateTime.now(), null);
+        when(settlementVerifier.verify("signed-body", "signature")).thenReturn(event);
+        assertThatThrownBy(() -> service.confirmSettlement("signed-body", "signature"))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("verified Checkout confirmation");
     }
 
     @Test
@@ -209,12 +424,15 @@ class PaymentServiceImplTest {
     @Test
     void repeatedSettlementEventIsIdempotentAfterPaymentLock() {
         InvoiceEntity invoice = openInvoice();
+        OffsetDateTime settledAt = OffsetDateTime.now();
         PaymentEntity payment = pendingPayment(invoice, paymentRequest(new BigDecimal("1000.00")));
         payment.setProviderEventId("event-duplicate");
+        payment.setPaymentDate(settledAt);
+        payment.setSettledAt(settledAt);
         payment.setPaymentStatus(PaymentStatus.SUCCESS);
         PaymentSettlementEvent event = new PaymentSettlementEvent(
                 "event-duplicate", "PROVIDER", "TX-1", invoice.getInvoiceId(), new BigDecimal("1000.00"),
-                "INR", "SUCCEEDED", OffsetDateTime.now(), null);
+                "INR", "SUCCEEDED", settledAt, null);
         when(settlementVerifier.verify("signed-body", "signature")).thenReturn(event);
         when(paymentRepository.findByProviderEventId(event.eventId())).thenReturn(Optional.empty());
         when(paymentRepository.findInvoiceIdByProviderAndProviderPaymentId("PROVIDER", "TX-1"))
@@ -361,6 +579,7 @@ class PaymentServiceImplTest {
         request.setPaymentMethod(PaymentMethod.UPI);
         request.setProvider("PROVIDER");
         request.setProviderPaymentId("TX-1");
+        request.setIdempotencyKey("invoice-payment-test-key");
         return request;
     }
 
@@ -373,7 +592,11 @@ class PaymentServiceImplTest {
         payment.setCurrencyCode("INR");
         payment.setPaymentMethod(request.getPaymentMethod());
         payment.setProvider(request.getProvider());
+        // This helper is used for pre-existing/settlement fixtures; new order creation is asserted separately.
         payment.setProviderPaymentId(request.getProviderPaymentId());
+        payment.setProviderOrderId("order_test");
+        payment.setProviderOrderStatus(ProviderOrderStatus.READY);
+        payment.setIdempotencyKey(request.getIdempotencyKey());
         payment.setPaymentDate(OffsetDateTime.now());
         payment.setPaymentStatus(PaymentStatus.PENDING);
         return payment;

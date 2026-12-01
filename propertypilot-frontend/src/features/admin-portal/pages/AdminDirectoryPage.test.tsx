@@ -43,10 +43,11 @@ describe('AdminDirectoryPage', () => {
     fireEvent.change(within(dialog).getByRole('textbox', { name: 'Service type code' }), { target: { value: 'DOCUMENTS' } });
     fireEvent.change(within(dialog).getByRole('textbox', { name: 'Catalogue category' }), { target: { value: 'Document Services' } });
     fireEvent.change(within(dialog).getByRole('textbox', { name: 'Customer-visible service name' }), { target: { value: 'Property document review' } });
+    fireEvent.change(within(dialog).getByRole('spinbutton', { name: 'Advance payment (%)' }), { target: { value: '0' } });
     await user.click(within(dialog).getAllByText('Plot')[0]);
     await user.click(within(dialog).getByRole('button', { name: 'Add service' }));
 
-    await waitFor(() => expect(apiClient.post).toHaveBeenCalledWith('/api/services/admin', expect.objectContaining({ serviceCode: 'PROPERTY_DOCUMENT_REVIEW', category: 'DOCUMENTS', catalogGroup: 'Document Services', eligiblePropertyTypes: ['PLOT'], activeFlag: false })));
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalledWith('/api/services/admin', expect.objectContaining({ serviceCode: 'PROPERTY_DOCUMENT_REVIEW', category: 'DOCUMENTS', catalogGroup: 'Document Services', eligiblePropertyTypes: ['PLOT'], advancePaymentPercentage: 0, activeFlag: false })));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 });

@@ -57,7 +57,7 @@ public class InvoiceEntity extends AuditableEntity {
 @Column(name = "status", nullable = false, length = 30)
 private InvoiceStatus status;
 
-    @Column(name = "issued_at", nullable = false)
+    @Column(name = "issued_at")
     private OffsetDateTime issuedAt;
 
     @Column(name = "due_at")

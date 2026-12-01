@@ -125,23 +125,29 @@ describe('InvoiceDetailPage', () => {
     expect(screen.queryByRole('button', { name: 'Register payment' })).toBeNull();
   });
 
-  it('requires a provider and provider transaction reference before registering payment', async () => {
+  it('requests a server-created checkout with an idempotency key instead of accepting provider references', async () => {
     state.invoiceDetail = {
       invoiceId: 'invoice-uuid', customerId: 'customer-uuid', customerName: 'Asha Customer', invoiceNumber: 'INV-2026-00045',
       entityType: 'SERVICE_REQUEST', entityId: 'request-uuid', invoiceType: 'SERVICE', invoiceAmount: 100, taxAmount: 18,
       status: 'SENT', issuedAt: '2026-10-01T00:00:00Z', dueAt: '2026-10-15T00:00:00Z', paidAt: null, description: 'Inspection service',
     };
+    state.paymentMutate.mockResolvedValue({ checkoutUrl: 'https://checkout.example.test/session/123' });
     const client = new QueryClient();
     render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/invoices/invoice-uuid']}><Routes><Route path="/invoices/:id" element={<InvoiceDetailPage />} /></Routes></MemoryRouter></QueryClientProvider>);
 
     fireEvent.click(screen.getByRole('button', { name: 'Register payment' }));
+    expect(screen.queryByLabelText(/provider/i)).toBeNull();
+    expect(screen.queryByLabelText(/transaction reference/i)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Register pending payment' }));
 
-    await waitFor(() => {
-      expect(screen.getByText('Enter the payment provider.')).toBeTruthy();
-      expect(screen.getByText('Enter the provider transaction reference.')).toBeTruthy();
-    });
-    expect(state.paymentMutate).not.toHaveBeenCalled();
+    await waitFor(() => expect(state.paymentMutate).toHaveBeenCalledWith(expect.objectContaining({
+      amount: 118,
+      paymentMethod: 'UPI',
+      idempotencyKey: expect.any(String),
+    })));
+    const paymentRequest = state.paymentMutate.mock.calls[0][0];
+    expect(paymentRequest).not.toHaveProperty('provider');
+    expect(paymentRequest).not.toHaveProperty('providerTransactionId');
   });
 
   it('does not count an unverified successful payment toward the invoice balance', () => {

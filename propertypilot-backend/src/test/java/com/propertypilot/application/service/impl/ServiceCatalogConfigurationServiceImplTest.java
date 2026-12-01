@@ -60,7 +60,23 @@ class ServiceCatalogConfigurationServiceImplTest {
         assertThat(response.requiresBeforePhoto()).isTrue();
         assertThat(response.requiresSignature()).isTrue();
         assertThat(response.billable()).isTrue();
+        assertThat(response.advancePaymentPercentage()).isEqualByComparingTo("0.00");
         verify(serviceRepository).save(any(ServiceEntity.class));
+    }
+
+    @Test
+    void billableServiceRequiresConfiguredPercentageAndRejectsOutOfRangeValues() {
+        ServiceConfigurationRequest missing = request();
+        missing.setAdvancePaymentPercentage(null);
+        assertThatThrownBy(() -> service.create(missing))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("Configure an advance percentage");
+
+        ServiceConfigurationRequest overLimit = request();
+        overLimit.setAdvancePaymentPercentage(new BigDecimal("100.01"));
+        assertThatThrownBy(() -> service.create(overLimit))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("between 0 and 100");
     }
 
     @Test
@@ -147,6 +163,7 @@ class ServiceCatalogConfigurationServiceImplTest {
         request.setRequiresDocumentUpload(false);
         request.setRemote(false);
         request.setBillable(true);
+        request.setAdvancePaymentPercentage(new BigDecimal("0.00"));
         return request;
     }
 }

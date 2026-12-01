@@ -26,33 +26,29 @@ public class CreatePaymentRequest {
     @DecimalMin(
             value = "0.01",
             message = "Amount must be greater than zero")
+    @jakarta.validation.constraints.Digits(integer = 13, fraction = 2,
+            message = "Amount cannot exceed two currency decimal places")
     private BigDecimal amount;
 
     @Schema(
-            description = "Payment method",
+            description = "Deprecated compatibility field; Razorpay instrument is taken from verified provider data",
             example = "UPI",
-            requiredMode =
-                    Schema.RequiredMode.REQUIRED)
-    @NotNull(
-            message = "Payment method is required")
+            deprecated = true)
     private PaymentMethod paymentMethod;
 
-    @Schema(
-            description = "Payment provider",
-            example = "PhonePe",
-            requiredMode = Schema.RequiredMode.REQUIRED)
-    @NotBlank(message = "Payment provider is required")
+    @NotBlank(message = "Idempotency key is required")
+    @Size(max = 120, message = "Idempotency key cannot exceed 120 characters")
+    private String idempotencyKey;
+
+    @Schema(description = "Deprecated and ignored. The server selects the payment provider.", deprecated = true)
     @Size(
             max = 100,
             message =
                     "Provider cannot exceed 100 characters")
     private String provider;
 
-    @Schema(
-            description = "External provider payment id",
-            example = "TXN123456789",
-            requiredMode = Schema.RequiredMode.REQUIRED)
-    @NotBlank(message = "Provider payment id is required")
+    @Schema(description = "Deprecated and ignored. Provider references are created by the server-side adapter.",
+            deprecated = true)
     @Size(
             max = 100,
             message =
@@ -85,6 +81,9 @@ public class CreatePaymentRequest {
             PaymentMethod paymentMethod) {
         this.paymentMethod = paymentMethod;
     }
+
+    public String getIdempotencyKey() { return idempotencyKey; }
+    public void setIdempotencyKey(String value) { idempotencyKey = value; }
 
     public String getProvider() {
         return provider;

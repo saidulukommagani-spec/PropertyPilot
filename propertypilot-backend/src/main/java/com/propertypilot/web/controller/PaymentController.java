@@ -2,6 +2,8 @@ package com.propertypilot.web.controller;
 
 import com.propertypilot.application.dto.CreatePaymentRequest;
 import com.propertypilot.application.dto.PaymentResponse;
+import com.propertypilot.application.dto.RazorpayCheckoutConfirmationRequest;
+import com.propertypilot.application.dto.RazorpayCheckoutConfirmationResponse;
 import com.propertypilot.application.service.PaymentService;
 
 import io.swagger.v3.oas.annotations.Operation;
@@ -71,6 +73,17 @@ public class PaymentController {
                     description = "HMAC-SHA256 signature of the unmodified request body")
             @RequestHeader("X-PropertyPilot-Signature") String signature) {
         return ResponseEntity.ok(paymentService.confirmSettlement(rawBody, signature));
+    }
+
+    @PostMapping("/{paymentId}/razorpay-confirmation")
+    @PreAuthorize("hasAnyRole('ADMIN','CUSTOMER')")
+    @Operation(summary = "Verify a Razorpay Checkout result using server-side provider verification")
+    public ResponseEntity<RazorpayCheckoutConfirmationResponse> confirmRazorpayCheckout(
+            @PathVariable @NotNull UUID paymentId,
+            @Valid @RequestBody RazorpayCheckoutConfirmationRequest request) {
+        RazorpayCheckoutConfirmationResponse result = paymentService.confirmRazorpayCheckout(paymentId, request);
+        return ResponseEntity.status(result.outcome() == RazorpayCheckoutConfirmationResponse.Outcome.REJECTED
+                ? HttpStatus.BAD_REQUEST : HttpStatus.OK).body(result);
     }
 
     @GetMapping("/{paymentId}")

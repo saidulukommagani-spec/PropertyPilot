@@ -95,6 +95,7 @@ public class QuoteServiceImpl implements QuoteService {
             return toResponse(estimateRepository.save(estimate));
         }
         requireOpen(estimate);
+        requireCapturedAdvanceTerms(estimate);
         reserveCouponDiscounts(estimate, now);
         estimate.setStatus("ACCEPTED");
         estimate.setAcceptedAt(now);
@@ -115,6 +116,7 @@ public class QuoteServiceImpl implements QuoteService {
             throw new BusinessException("This quote has expired. Request a new estimate before booking");
         }
         if ("ACCEPTED".equals(estimate.getStatus())) {
+            requireCapturedAdvanceTerms(estimate);
             request.setQuoteId(quoteId);
             request.setPropertyId(estimate.getProperty().getPropertyId());
             request.setServiceId(estimate.getService().getServiceId());
@@ -122,6 +124,7 @@ public class QuoteServiceImpl implements QuoteService {
             return serviceRequestService.createRequest(request);
         }
         requireOpen(estimate);
+        requireCapturedAdvanceTerms(estimate);
         reserveCouponDiscounts(estimate, now);
         estimate.setStatus("ACCEPTED");
         estimate.setAcceptedAt(now);
@@ -250,6 +253,8 @@ public class QuoteServiceImpl implements QuoteService {
                 estimate.getDiscountAmount(),
                 estimate.getTaxAmount(),
                 estimate.getTotalAmount(),
+                estimate.getAdvancePaymentPercentage(),
+                estimate.getRequiredAdvanceAmount(),
                 estimate.getCurrencyCode(),
                 standardPrice,
                 savings,
@@ -262,6 +267,12 @@ public class QuoteServiceImpl implements QuoteService {
                 customerEmail,
                 propertyName,
                 estimate.getCreatedAt());
+    }
+
+    private void requireCapturedAdvanceTerms(PricingEstimateEntity estimate) {
+        if (estimate.getAdvancePaymentPercentage() == null || estimate.getRequiredAdvanceAmount() == null) {
+            throw new BusinessException("This accepted quote predates advance terms and requires a new quote");
+        }
     }
 
     private List<QuoteLineItemResponse> customerLineItems(PricingEstimateEntity estimate,

@@ -46,6 +46,9 @@ public class ServiceEntity
     @Column(name = "base_price")
     private BigDecimal basePrice = BigDecimal.ZERO;
 
+    @Column(name = "advance_payment_percentage", precision = 5, scale = 2)
+    private BigDecimal advancePaymentPercentage;
+
     @Column(name = "active_flag")
     private Boolean activeFlag = true;
 
@@ -138,6 +141,9 @@ public class ServiceEntity
     public void setBasePrice(BigDecimal basePrice) {
         this.basePrice = basePrice;
     }
+
+    public BigDecimal getAdvancePaymentPercentage() { return advancePaymentPercentage; }
+    public void setAdvancePaymentPercentage(BigDecimal value) { this.advancePaymentPercentage = value; }
 
     public Boolean getActiveFlag() {
         return activeFlag;

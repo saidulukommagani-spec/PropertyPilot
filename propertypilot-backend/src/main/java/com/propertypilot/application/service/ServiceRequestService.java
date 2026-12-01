@@ -10,12 +10,16 @@ import com.propertypilot.infrastructure.persistence.entity.ServiceEntity;
 
 import java.util.List;
 import java.util.UUID;
+import java.math.BigDecimal;
 
 
 public interface ServiceRequestService {
 
     ServiceRequestResponse createRequest(
             CreateServiceRequestRequest request);
+
+    void advancePaymentSettled(UUID serviceRequestId);
+    void validateAdvancePaymentRequest(UUID serviceRequestId, BigDecimal requestedAmount, BigDecimal alreadyAllocated);
 
     /** Internal subscription-entitlement path used by MonitoringRunService only. */
     ServiceRequestResponse createEntitledMonitoringRequest(
@@ -37,11 +41,13 @@ public interface ServiceRequestService {
             UUID serviceRequestId,
             UpdateServiceRequestRequest request);
 
-            ServiceRequestResponse assignRequest(
+    ServiceRequestResponse assignRequest(
         UUID serviceRequestId,
         UUID assignedTo,
         UUID assignedBy,
         String reason);
+
+    ServiceRequestResponse assignAgentForAdmin(UUID serviceRequestId, UUID assignedUserId);
 
 ServiceRequestResponse acceptRequest(
         UUID serviceRequestId,
@@ -57,11 +63,20 @@ ServiceRequestResponse completeRequest(
         UUID serviceRequestId,
         String reason);
 
+    ServiceRequestResponse completeRequestAfterAdminReview(
+            UUID serviceRequestId,
+            String reason);
+
 void completeRequestIfReady(UUID serviceRequestId, String reason);
 
 ServiceRequestResponse cancelRequest(
         UUID serviceRequestId,
         String reason);
+
+    ServiceRequestResponse cancelAdminServiceRequest(UUID serviceRequestId, String reason);
+
+    ServiceRequestResponse cancelDocumentProcurementRequest(
+            UUID serviceRequestId, String reason, String cancellationReasonCode);
         ServiceRequestResponse assignAgent(
         UUID serviceRequestId,
         UUID agentId);
